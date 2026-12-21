@@ -84,3 +84,20 @@ market_state:                 # Phase 2 (L1): EWMA, GJR-GARCH, HMM 3-state, Kalm
   kalman_z_threshold: 1.5    # |slope z| >= threshold -> BULLISH/BEARISH
   eval_window_bars: 250      # out-of-sample evaluation window
   eval_refit_interval_bars: 96
+
+backtest:                    # Phase 3 (L2): walk-forward purge+embargo + release gate
+  dev_fraction: 0.8          # development share; remainder is the frozen holdout
+  folds: 3                   # expanding walk-forward folds inside development
+  min_train_bars: 200        # first training window length (bars)
+  embargo_bars: 96           # gap after purge before each test block
+  risk_per_trade_pct: 0.5    # risk per trade used in the equity/DD simulation
+  min_trades_dev: 30         # gate: minimum OOS trades in development
+  min_test_samples: 50       # below this OOS test sample count -> INSUFFICIENT_DATA
+  pf_min_dev: 1.15           # gate: profit factor in development
+  sharpe_min_dev: 0.5        # gate: annualised daily Sharpe in development
+  max_dd_max_dev_pct: 10.0   # gate: max drawdown % in development
+  win_rate_min: 0.45         # gate: win rate floor (also >= base rate)
+  avg_trade_min_pips: 0.0    # gate: average net trade after costs
+  holdout_pf_min: 1.10       # gate: profit factor on frozen holdout
+  holdout_sharpe_min: 0.0    # gate: daily Sharpe on frozen holdout
+  ece_bins: 10               # reliability diagram / ECE bins

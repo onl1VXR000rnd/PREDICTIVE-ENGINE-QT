@@ -544,3 +544,389 @@ def test_signal_persists_market_state_to_duckdb_and_json(client, app):
         con.close()
     assert count >= 1
     assert eval_count >= 1
+
+
+# --------------------------------------------------------------- Fase 3 (L2)
+
+
+def _trending_bars(count: int = 2200, seed: int = 7) -> list[Bar]:
+    import random
+
+    rng = random.Random(seed)
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    price = 2500.0
+    trend = 0.0
+    out: list[Bar] = []
+    for i in range(count):
+        if i % 250 == 0:
+            trend = rng.choice((-1, 1)) * 0.55
+        o = price
+        c = max(1.0, o + trend + rng.gauss(0, 0.35))
+        hi = max(o, c) + abs(rng.gauss(0, 0.25))
+        lo = min(o, c) - abs(rng.gauss(0, 0.25))
+        out.append(Bar(t0 + timedelta(minutes=15 * i), o, hi, lo, c, 100, 20))
+        price = c
+    return out
+
+
+def _uptrend_bars(count: int = 400, seed: int = 3) -> list[Bar]:
+    import random
+
+    rng = random.Random(seed)
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    price = 2000.0
+    out: list[Bar] = []
+    for i in range(count):
+        o = price
+        c = o + 0.9 + rng.gauss(0, 0.3)
+        hi = c + abs(rng.gauss(0, 0.15))
+        lo = o - abs(rng.gauss(0, 0.15))
+        out.append(Bar(t0 + timedelta(minutes=15 * i), o, hi, lo, c, 100, 20))
+        price = c
+    return out
+
+
+def test_triple_barrier_labels_and_cost_model():
+    from core.labeling import CostModel, LabelConfig, atr_series, label_at, label_series
+
+    cost = CostModel(spread_pips=2.0, commission_pips=1.5, swap_pips_per_bar=0.25)
+    assert cost.total_pips(4) == pytest.approx(4.5)
+    assert cost.total_pips(-3) == pytest.approx(3.5)
+
+    cfg = LabelConfig(k_tp=1.5, k_sl=1.0, barrier_atr=14, max_horizon_bars=2)
+    atrs = [1.0, 1.0, 1.0, 1.0]
+    closes = [100.0, 100.1, 100.2, 100.0]
+
+    tp = label_at(0, [100.0, 101.6, 100.2, 100.0], [100.0, 99.8, 99.5, 99.5], closes, 0.01, atr=1.0, config=cfg)
+    assert (tp.label, tp.exit_index, tp.exit_reason, tp.holding_bars) == (1, 1, "tp", 1)
+    assert tp.exit_price == pytest.approx(101.5)
+    assert tp.tp_distance == pytest.approx(1.5)
+    assert tp.sl_distance == pytest.approx(1.0)
+
+    sl = label_at(0, [100.0, 100.4, 99.2, 100.0], [100.0, 99.8, 98.8, 99.0], closes, 0.01, atr=1.0, config=cfg)
+    assert (sl.label, sl.exit_index, sl.exit_reason, sl.holding_bars) == (-1, 2, "sl", 2)
+    assert sl.exit_price == pytest.approx(99.0)
+
+    tie = label_at(0, [100.0, 101.6, 100.2, 100.0], [100.0, 98.9, 99.5, 99.5], closes, 0.01, atr=1.0, config=cfg)
+    assert (tie.label, tie.exit_index, tie.exit_reason) == (-1, 1, "sl")
+
+    timeout = label_at(0, [100.0, 100.3, 100.4, 100.0], [100.0, 99.8, 99.7, 99.5], closes, 0.01, atr=1.0, config=cfg)
+    assert (timeout.label, timeout.exit_index, timeout.exit_reason, timeout.holding_bars) == (0, 2, "timeout", 2)
+    assert timeout.exit_price == pytest.approx(100.2)
+
+    assert label_at(3, [100.0] * 4, [100.0] * 4, closes, 0.01, atr=1.0, config=cfg) is None
+
+    series = label_series([100.0, 101.6, 100.2, 100.0], [100.0, 99.8, 99.5, 99.5], closes, 0.01, cfg, atrs=atrs)
+    assert series[0].label == 1
+    assert series[2].label == 0
+    assert series[3] is None
+
+    bars = _trending_bars(40, seed=11)
+    highs = [b.high for b in bars]
+    lows = [b.low for b in bars]
+    full_atr = atr_series(highs, lows, [b.close for b in bars], 14)
+    assert full_atr[13] is None and full_atr[14] is not None
+    assert atr_series(highs[:25], lows[:25], [b.close for b in bars[:25]], 14) == full_atr[:25]
+
+
+def test_resolve_trade_long_and_short():
+    from core.labeling import resolve_trade
+
+    highs = [100.0, 100.2, 100.1]
+    lows = [100.0, 98.4, 99.8]
+    closes = [100.0, 98.6, 99.9]
+    short = resolve_trade(
+        entry_price=100.0,
+        direction=-1,
+        highs=highs,
+        lows=lows,
+        closes=closes,
+        start_index=0,
+        tp_distance=1.5,
+        sl_distance=1.0,
+        max_horizon_bars=2,
+        pip_size=0.01,
+    )
+    assert (short.result, short.label, short.exit_index) == ("tp", -1, 1)
+    assert short.exit_price == pytest.approx(98.5)
+    assert short.tp_pips == pytest.approx(150.0)
+    assert short.sl_pips == pytest.approx(100.0)
+    assert short.trade_pips == pytest.approx(150.0)
+    assert short.r_multiple == pytest.approx(1.5)
+
+    long_ = resolve_trade(
+        entry_price=100.0,
+        direction=1,
+        highs=highs,
+        lows=lows,
+        closes=closes,
+        start_index=0,
+        tp_distance=1.5,
+        sl_distance=1.0,
+        max_horizon_bars=2,
+        pip_size=0.01,
+    )
+    assert (long_.result, long_.label, long_.exit_index) == ("sl", -1, 1)
+    assert long_.exit_price == pytest.approx(99.0)
+    assert long_.trade_pips == pytest.approx(-100.0)
+    assert long_.r_multiple == pytest.approx(-1.0)
+
+
+def test_price_features_are_causal_and_complete(feed):
+    import dataclasses
+
+    from core.features import FEATURE_NAMES, FEATURES_VERSION, build_price_features
+
+    bars = feed.get_bars("XAUUSD", "M15", limit=300)
+    assert len(bars) == 300
+    feats = build_price_features(bars, pip_size=0.01, timeframe_minutes=15)
+    assert len(feats) == len(bars)
+    assert FEATURES_VERSION == "1.0.0"
+    assert set(feats[-1].keys()) == set(FEATURE_NAMES)
+    for key in ("log_return_1", "rsi_14", "adx_14", "bb_percent_b", "ema_trend_dist_atr"):
+        assert feats[-1][key] is not None
+
+    mutated = list(bars[:120]) + [
+        dataclasses.replace(b, open=b.open * 3, high=b.high * 3, low=b.low * 3, close=b.close * 3)
+        for b in bars[120:]
+    ]
+    after = build_price_features(mutated, pip_size=0.01, timeframe_minutes=15)
+    assert feats[:120] == after[:120]
+    assert feats[120:] != after[120:]
+
+
+def test_walk_forward_folds_have_purge_and_embargo():
+    from core.backtest import make_walk_forward_folds
+
+    folds, dev_end = make_walk_forward_folds(
+        1000,
+        dev_fraction=0.8,
+        n_folds=3,
+        min_train_bars=200,
+        purge_bars=4,
+        embargo_bars=96,
+    )
+    assert dev_end == 800
+    assert [f.index for f in folds] == [0, 1, 2]
+    for i, fold in enumerate(folds):
+        assert fold.train_start == 0
+        assert fold.test_start == fold.train_end + fold.purge_bars + fold.embargo_bars
+        assert (fold.train_end - 1) + fold.purge_bars < fold.test_start
+        if i:
+            assert fold.train_end == folds[i - 1].test_end
+    assert folds[-1].test_end == dev_end
+
+    short_folds, short_end = make_walk_forward_folds(
+        150,
+        dev_fraction=0.8,
+        n_folds=3,
+        min_train_bars=200,
+        purge_bars=4,
+        embargo_bars=96,
+    )
+    assert short_folds == []
+    assert short_end == 120
+
+
+def test_probability_and_trade_metrics():
+    from core.backtest import _prob_metrics, _trade_metrics
+
+    pm = _prob_metrics(
+        [
+            {"p": [0.7, 0.2, 0.1], "base": [0.4, 0.3, 0.3], "y": 0},
+            {"p": [0.2, 0.5, 0.3], "base": [0.4, 0.3, 0.3], "y": 2},
+        ],
+        10,
+    )
+    brier = (0.14 + 0.78) / 2
+    brier_base = (0.54 + 0.74) / 2
+    assert pm["n_samples"] == 2
+    assert pm["brier"] == pytest.approx(brier)
+    assert pm["brier_base"] == pytest.approx(brier_base)
+    assert pm["brier_skill_score"] == pytest.approx(1.0 - brier / brier_base, abs=1e-6)
+    assert pm["log_loss"] == pytest.approx((-math.log(0.7) - math.log(0.3)) / 2, abs=1e-6)
+    assert pm["ece"] == pytest.approx(0.40, abs=1e-6)
+    assert len(pm["reliability"]) == 10
+
+    trades = [
+        {"pips": 20.0, "r_multiple": 2.0, "entry_utc": "2026-01-01T00:00:00Z", "exit_utc": "2026-01-01T00:15:00Z", "risk_frac": 0.005},
+        {"pips": -10.0, "r_multiple": -1.0, "entry_utc": "2026-01-01T00:15:00Z", "exit_utc": "2026-01-01T00:30:00Z", "risk_frac": 0.005},
+        {"pips": 5.0, "r_multiple": 0.5, "entry_utc": "2026-01-02T00:00:00Z", "exit_utc": "2026-01-02T00:15:00Z", "risk_frac": 0.005},
+    ]
+    tm = _trade_metrics(trades, 10, n_bins=10)
+    assert tm["n_trades"] == 3
+    assert tm["win_rate"] == pytest.approx(2 / 3, abs=1e-4)
+    assert tm["profit_factor"] == pytest.approx(2.5, abs=1e-4)
+    assert tm["avg_trade_pips"] == pytest.approx(5.0)
+    assert tm["exposure"] == pytest.approx(0.3)
+    assert tm["max_drawdown_pct"] == pytest.approx(0.5, abs=1e-4)
+
+
+def test_run_walk_forward_rejects_noise_and_validates_trend(store, feed):
+    from core.backtest import run_walk_forward
+    from core.labeling import CostModel
+
+    store.registry.load()
+    template = store.registry.templates["trend_follow"]
+    cost = CostModel(spread_pips=2.0, commission_known=False)
+
+    noise_bars = feed.get_bars("XAUUSD", "M15", limit=1000)
+    noise = run_walk_forward(
+        bars=noise_bars,
+        template=template,
+        backtest_cfg=store.settings.backtest,
+        market_cfg=store.settings.market_state,
+        symbol="XAUUSD",
+        timeframe="M15",
+        pip_size=0.01,
+        cost=cost,
+        generated_utc=ANCHOR_UTC,
+    )
+    assert noise["verdict"] in ("REJECTED", "INSUFFICIENT_DATA")
+    assert noise["verdict"] != "VALIDATED"
+    assert noise["release_gate"]["commission_known"] is False
+    assert any("Commission is unknown" in w for w in noise["release_gate"]["warnings"])
+    assert noise["protocol"]["meta_label"] is None
+    assert noise["features"]["version"] == "1.0.0"
+    assert noise["holdout"]["evaluated"] is False
+
+    trend_bars = _trending_bars()
+    report = run_walk_forward(
+        bars=trend_bars,
+        template=template,
+        backtest_cfg=store.settings.backtest,
+        market_cfg=store.settings.market_state,
+        symbol="XAUUSD",
+        timeframe="M15",
+        pip_size=0.01,
+        cost=CostModel(spread_pips=2.0),
+        generated_utc=ANCHOR_UTC,
+    )
+    assert report["verdict"] == "VALIDATED"
+    assert len(report["folds"]) == 3
+    assert report["holdout"]["evaluated"] is True
+    assert report["holdout"]["from_cache"] is False
+    assert all(c["passed"] for c in report["release_gate"]["criteria"])
+    live = report["probabilities_for_live"]["UP"]
+    assert live["up"] + live["down"] + live["neutral"] == pytest.approx(1.0, abs=1e-3)
+
+    cached = run_walk_forward(
+        bars=trend_bars,
+        template=template,
+        backtest_cfg=store.settings.backtest,
+        market_cfg=store.settings.market_state,
+        symbol="XAUUSD",
+        timeframe="M15",
+        pip_size=0.01,
+        cost=CostModel(spread_pips=2.0),
+        generated_utc=ANCHOR_UTC,
+        holdout_cache={report["protocol"]["holdout_key"]: report["holdout"]},
+    )
+    assert cached["verdict"] == "VALIDATED"
+    assert cached["holdout"]["evaluated"] is True
+    assert cached["holdout"]["from_cache"] is True
+
+
+def test_evaluation_service_writes_artifacts(store, feed, tmp_path):
+    from core.backtest import EvaluationService
+    from core.broker_profile import BrokerProfileStore
+
+    bars = feed.get_bars("XAUUSD", "M15", limit=800)
+    bstore = BarStore(tmp_path / "bars")
+    bstore.upsert("XAUUSD", "M15", bars, now=ANCHOR_UTC)
+    profile = BrokerProfileStore(store=store, bar_store=bstore, clock=lambda: ANCHOR_UTC)
+    service = EvaluationService(
+        store=store,
+        bar_store=bstore,
+        profile=profile,
+        data_dir=tmp_path,
+        clock=lambda: ANCHOR_UTC,
+    )
+    assert service.start() is True
+    assert service.wait(timeout=30) is True
+
+    latest = service.latest()
+    assert latest["available"] is True
+    assert set(latest["templates"].keys()) == {"trend_follow", "vol_regime_only"}
+    assert latest["active_template_id"] == "vol_regime_only"
+    assert latest["templates"]["vol_regime_only"]["verdict"] == "INSUFFICIENT_DATA"
+    assert latest["templates"]["vol_regime_only"]["overall"]["n_trades"] == 0
+    assert len(latest["comparison"]) == 2
+
+    root = tmp_path / "evaluation"
+    for tid in ("trend_follow", "vol_regime_only"):
+        assert (root / f"{tid}_latest.json").is_file()
+        assert (root / f"{tid}_fold_metrics.csv").is_file()
+        assert (root / f"{tid}_trades.csv").is_file()
+        assert (root / f"{tid}_release_gate.csv").is_file()
+    assert (root / "latest.json").is_file()
+    assert (root / "comparison.csv").is_file()
+    header = (root / "trend_follow_fold_metrics.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert header.startswith("scope,fold,train_end")
+    comparison_header = (root / "comparison.csv").read_text(encoding="utf-8").splitlines()[0]
+    assert comparison_header.startswith("template_id,baseline_type,verdict")
+    status = service.run_status()
+    assert status["state"] == "done"
+    assert status["verdicts"]["vol_regime_only"] == "INSUFFICIENT_DATA"
+
+
+def test_signal_overlay_requires_validated_template(store):
+    from core.signal_engine import SignalEngine
+
+    store.registry.load()
+    template = store.registry.templates["trend_follow"]
+    bars = _uptrend_bars()
+    bar_close = bars[-1].open_time_utc + timedelta(minutes=15)
+
+    report = {
+        "verdict": "VALIDATED",
+        "template_version": template.version,
+        "symbol": "XAUUSD",
+        "timeframe": "M15",
+        "probabilities_for_live": {
+            "UP": {"up": 0.62, "down": 0.20, "neutral": 0.18, "n": 50},
+            "DOWN": {"up": 0.25, "down": 0.60, "neutral": 0.15, "n": 40},
+            "NONE": {"up": 0.40, "down": 0.40, "neutral": 0.20, "n": 30},
+            "base": {"up": 0.40, "down": 0.40, "neutral": 0.20, "n": 120},
+        },
+    }
+    fake = SimpleNamespace(
+        evaluation=SimpleNamespace(latest=lambda: {"templates": {"trend_follow": report}}),
+        bar_store=SimpleNamespace(get_bars=lambda symbol, timeframe, limit=1200: list(bars)),
+    )
+    overlay = SignalEngine._template_overlay(
+        fake,
+        template=template,
+        symbol="XAUUSD",
+        timeframe="M15",
+        bar_close=bar_close,
+        tf_seconds=900,
+        pip_size=0.01,
+        spread_pips=2.0,
+        settings=store.settings,
+        market_doc=None,
+    )
+    assert overlay["validated"] is True
+    assert overlay["direction"] == "UP"
+    assert overlay["probability"]["up"] == pytest.approx(0.62)
+    assert overlay["p_tp_before_sl"] == pytest.approx(0.62)
+    assert overlay["ev_net"] is not None
+    assert overlay["model_id"] == "baseline_trend_follow"
+
+    report_rejected = dict(report, verdict="REJECTED")
+    fake.evaluation = SimpleNamespace(latest=lambda: {"templates": {"trend_follow": report_rejected}})
+    fallback = SignalEngine._template_overlay(
+        fake,
+        template=template,
+        symbol="XAUUSD",
+        timeframe="M15",
+        bar_close=bar_close,
+        tf_seconds=900,
+        pip_size=0.01,
+        spread_pips=2.0,
+        settings=store.settings,
+        market_doc=None,
+    )
+    assert fallback["validated"] is False
+    assert fallback["direction"] == "UNCERTAIN"
+    assert fallback["model_id"] == "stub_rule"

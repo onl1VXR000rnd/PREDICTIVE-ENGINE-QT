@@ -127,3 +127,33 @@ def test_flatten_diff_nested():
     new2 = copy.deepcopy(old)
     new2["list"] = [1, 3]
     assert flatten_diff(old, new2) == [{"path": "list", "old": [1, 2], "new": [1, 3]}]
+
+
+def test_phase3_backtest_settings_and_trend_follow_template(store):
+    bt = store.settings.backtest
+    assert bt.dev_fraction == pytest.approx(0.8)
+    assert bt.folds == 3
+    assert bt.min_train_bars == 200
+    assert bt.embargo_bars == 96
+    assert bt.min_trades_dev == 30
+    assert bt.min_test_samples == 50
+    assert bt.pf_min_dev == pytest.approx(1.15)
+    assert bt.sharpe_min_dev == pytest.approx(0.5)
+    assert bt.max_dd_max_dev_pct == pytest.approx(10.0)
+    assert bt.win_rate_min == pytest.approx(0.45)
+    assert bt.holdout_pf_min == pytest.approx(1.10)
+    assert bt.holdout_sharpe_min == pytest.approx(0.0)
+
+    assert (store.templates_dir / "trend_follow.json").is_file()
+    store.registry.load()
+    tpl = store.registry.templates["trend_follow"]
+    assert tpl.baseline.type == "trend_follow"
+    assert tpl.baseline.params["ema_fast"] == 20
+    assert tpl.baseline.params["ema_slow"] == 50
+    assert tpl.baseline.params["ema_trend"] == 200
+    assert tpl.horizon_bars == 4
+    assert tpl.labeling.k_tp == pytest.approx(1.5)
+    assert tpl.labeling.k_sl == pytest.approx(1.0)
+    assert tpl.labeling.cost_model == "spread_plus_commission"
+    assert tpl.ml.enabled is False
+    assert tpl.status == "candidate"

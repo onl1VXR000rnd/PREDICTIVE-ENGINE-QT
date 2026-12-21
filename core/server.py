@@ -166,7 +166,7 @@ def create_app(
     app = FastAPI(
         title=f"{ENGINE_NAME} API",
         version=ENGINE_VERSION,
-        description="Phase 1 API: L0 automated data, broker profile, gating, EA connector, events.",
+        description="Phase 3 API: L1 market state, L2 fast-cutter baselines, walk-forward evaluation and release gate.",
         docs_url="/api/docs",
         redoc_url=None,
         openapi_url="/api/openapi.json",
@@ -179,6 +179,7 @@ def create_app(
     app.state.bus = bus
     app.state.ea = ea
     app.state.engine = engine
+    app.state.evaluation = engine.evaluation
     app.state.clock = clock
     app.state.shutdown_callback = shutdown_callback
     app.state.started_monotonic = time.monotonic()
@@ -422,9 +423,30 @@ def create_app(
     @app.get("/api/v1/evaluation/summary", tags=["market_state"])
     def get_evaluation_summary() -> dict[str, Any]:
         doc = engine.latest_evaluation()
-        if doc is None:
-            return {"available": False, "evaluation": None}
-        return {"available": True, "evaluation": doc}
+        wf = engine.latest_walk_forward()
+        run = engine.evaluation.run_status()
+        walk_forward = {
+            "available": bool(wf.get("available")),
+            "generated_utc": wf.get("generated_utc"),
+            "active_template_id": wf.get("active_template_id"),
+            "verdict": wf.get("verdict"),
+            "active": wf.get("active"),
+            "comparison": wf.get("comparison") or [],
+            "artifacts": wf.get("artifacts") or {},
+        }
+        return {
+            "available": doc is not None,
+            "evaluation": doc,
+            "walk_forward": walk_forward,
+            "run": run,
+        }
+
+    @app.post("/api/v1/evaluation/run", tags=["evaluation"])
+    def run_evaluation() -> JSONResponse:
+        started = engine.evaluation.start()
+        if not started:
+            raise ApiError(409, "EVALUATION_RUNNING", "A walk-forward evaluation is already running.")
+        return JSONResponse(status_code=202, content={"status": "started", "run": engine.evaluation.run_status()})
 
     # ------------------------------------------------------------------- engine
     @app.post("/api/v1/engine/recompute", tags=["engine"])
@@ -469,6 +491,12 @@ def create_app(
     @app.get("/api/v1/templates", tags=["settings"])
     def get_templates() -> dict[str, Any]:
         summary, active = store.templates_summary()
+        wf = engine.evaluation.latest()
+        comparison = {row.get("template_id"): row for row in (wf.get("comparison") or []) if isinstance(row, dict)}
+        for entry in summary:
+            row = comparison.get(entry.get("id"))
+            entry["release_status"] = (row.get("verdict") or "NOT_EVALUATED").lower() if row else "not_evaluated"
+            entry["evaluation"] = row
         return {"active": active, "templates": summary}
 
     # --------------------------------------------------------------------- logs

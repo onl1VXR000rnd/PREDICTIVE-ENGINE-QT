@@ -8,33 +8,33 @@ or modifies orders.**
 
 Full design: `docs/PREDICTIVE-ENGINE_BLUEPRINT.md`.
 
-## Current status: Phase 2 - L1 Market State
+## Current status: Phase 3 - L2 Fast Cutter
 
-Phases 0-2 ship the contracts, the engine skeleton, the L0 data layer (Parquet +
-DuckDB bar store, FixtureFeed/MT5Feed, session calendar) and the L1 market-state
-models (EWMA volatility baseline, GJR-GARCH(1,1) forecast, 3-state Gaussian HMM
-regime probabilities, Kalman local linear trend). Every bar-close signal carries
-`volatility`, `regime` and `trend`, and L1 out-of-sample metrics (QLIKE/MSE vs
-EWMA, HMM OOS log-likelihood) are persisted to DuckDB and JSON.
+Phases 0-3 ship the contracts, the engine skeleton, the L0 data layer (Parquet +
+DuckDB bar store, FixtureFeed/MT5Feed, session calendar), the L1 market-state
+models (EWMA baseline, GJR-GARCH(1,1), 3-state Gaussian HMM, Kalman trend) and the
+L2 fast-cutter layer: triple-barrier labels, causal feature builder v1, the
+`trend_follow` baseline template, purge+embargo walk-forward backtest, release gate
+and JSON/CSV evaluation reports. A template only emits directional signals
+(`BUY`/`SELL`) when its walk-forward verdict is `VALIDATED`; otherwise the engine
+runs the `vol_regime_only` fallback and says so in `reasons`.
 
 | Component | Path | Notes |
 |---|---|---|
 | Contract schemas (v1.0.0) | `schemas/*.schema.json` | `signal`, `ea_snapshot`, `broker_profile`, `event` |
-| Engine | `core/` | `config.py`, `contracts.py`, `decision.py`, `data_feed.py`, `bar_store.py`, `mt5_feed.py`, `broker_profile.py`, `market_state.py`, `storage.py`, `signal_engine.py`, `server.py` |
+| Engine | `core/` | `config.py`, `contracts.py`, `decision.py`, `data_feed.py`, `bar_store.py`, `mt5_feed.py`, `broker_profile.py`, `market_state.py`, `labeling.py`, `features.py`, `backtest.py`, `storage.py`, `signal_engine.py`, `server.py` |
 | Launcher | `StartPredictiveEngine.py` | Single command starts API + WebUI on fixed port 8089 |
-| WebUI | `webui/` | Vanilla HTML/CSS/JS, vendored Tailwind browser build, local SVG icons, fixed 2560x1440 layout; Overview market-state panel + L1 evaluation panel |
-| EA Connector v0 | `PES_EA_Connector/Predictive_Engine_Connector.mq5` | Handshake, heartbeat, snapshot, signal polling (409/404), HUD, alerts |
-| Config | `config/settings.yaml`, `config/templates/vol_regime_only.json`, `config/sessions_default.json`, `config/ea_indicators.json` | Validated on load and on every settings update; `market_state` section holds L1 parameters |
-| Tests | `tests/` | `pytest` suite covering schemas, decision derivation, config validation, API flow, gating, L0 data layer, L1 models and evaluation |
+| WebUI | `webui/` | Vanilla HTML/CSS/JS, vendored Tailwind browser build, local SVG icons, fixed 2560x1440 layout; Evaluation tab shows walk-forward folds, release gate and template comparison; template dropdown in Settings |
+| EA Connector v0 | `PES_EA_Connector/Predictive_Engine_Connector.mq5` | Handshake, heartbeat, snapshot, signal polling (409/404), HUD, arrows/alerts only for `BUY`/`SELL` |
+| Config | `config/settings.yaml`, `config/templates/{trend_follow,vol_regime_only}.json`, `config/sessions_default.json`, `config/ea_indicators.json` | `market_state` (L1) and `backtest` (walk-forward + release gate) sections |
+| Tests | `tests/` | `pytest` suite covering schemas, decision derivation, config validation, API flow, gating, L0 data layer, L1 models, L2 labeling/features/backtest/gate |
 
-What Phase 2 does **not** do yet:
+What Phase 3 does **not** do yet:
 
-- No live MT5 data feed. The engine runs on `FixtureFeed`, a deterministic price
-  fixture (fixed anchor in tests, rolling clock in the launcher).
-- The baseline `vol_regime_only` is still a sanity stub: it returns `HOLD` / `WAIT`
-  with 50/50 probabilities and never emits `BUY` or `SELL`. L1 market state is
-  attached to every signal without changing the directional decision.
-- No trained baseline/ML direction model or purged walk-forward folds (Phase 3+).
+- No live MT5 data feed. The engine runs on `FixtureFeed` in tests; the launcher
+  uses MT5 when available.
+- Meta-labeling / ML models (Phase 4), risk layer and Monte Carlo (Phase 5).
+- The holdout segment is frozen by template + protocol key and reused from cache.
 
 ## Requirements
 
@@ -94,7 +94,10 @@ Errors use one envelope: `{"error": {"code": "...", "message": "...", "fields": 
 | POST | `/api/v1/engine/recompute` | Evaluate the latest closed bar now |
 | POST | `/api/v1/engine/start` / `stop` / `shutdown` | Scheduler control |
 | GET / PUT | `/api/v1/settings` | Read or update validated settings (host/port/`schema_version` read-only) |
-| GET | `/api/v1/templates` | Template registry summary |
+| GET | `/api/v1/templates` | Template registry summary with release status per template |
+| GET | `/api/v1/market-state/latest` | Latest L1 market state document (404 `NO_MARKET_STATE`) |
+| GET | `/api/v1/evaluation/summary` | L1 evaluation + walk-forward report, release gate and run status |
+| POST | `/api/v1/evaluation/run` | Start the walk-forward evaluation for every template (202, 409 if running) |
 | GET | `/api/v1/logs` | Recent events (`limit`, `level`, `type`, `q`) |
 | GET | `/events` | Server-Sent Events stream of engine events |
 | POST | `/api/v1/ea/handshake` `heartbeat` `snapshot` `signal-ack` | EA Connector ingestion |

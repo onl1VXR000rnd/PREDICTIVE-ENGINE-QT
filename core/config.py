@@ -28,7 +28,7 @@ LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
 # Baseline yang sudah punya implementasi nyata di fase ini.
 # Template dengan baseline lain ditandai tidak valid (jujur), bukan dijalankan sebagai stub.
-SUPPORTED_BASELINES: frozenset[str] = frozenset({"vol_regime_only"})
+SUPPORTED_BASELINES: frozenset[str] = frozenset({"vol_regime_only", "trend_follow"})
 
 SETTINGS_HEADER = (
     "# =============================================================================\n"
@@ -269,6 +269,28 @@ class MarketStateSettings(BaseModel):
         return value
 
 
+class BacktestSettings(BaseModel):
+    """Phase 3 (L2) walk-forward protocol and release gate thresholds."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dev_fraction: float = Field(default=0.8, ge=0.5, le=0.95)
+    folds: int = Field(default=3, ge=2, le=10)
+    min_train_bars: int = Field(default=200, ge=50, le=5000)
+    embargo_bars: int = Field(default=96, ge=0, le=5000)
+    risk_per_trade_pct: float = Field(default=0.5, gt=0.0, le=5.0)
+    min_trades_dev: int = Field(default=30, ge=5, le=10000)
+    min_test_samples: int = Field(default=50, ge=10, le=100000)
+    pf_min_dev: float = Field(default=1.15, ge=0.0, le=10.0)
+    sharpe_min_dev: float = Field(default=0.5, ge=-10.0, le=10.0)
+    max_dd_max_dev_pct: float = Field(default=10.0, gt=0.0, le=100.0)
+    win_rate_min: float = Field(default=0.45, ge=0.0, le=1.0)
+    avg_trade_min_pips: float = Field(default=0.0, ge=-10.0, le=100.0)
+    holdout_pf_min: float = Field(default=1.10, ge=0.0, le=10.0)
+    holdout_sharpe_min: float = Field(default=0.0, ge=-10.0, le=10.0)
+    ece_bins: int = Field(default=10, ge=2, le=50)
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -282,6 +304,7 @@ class Settings(BaseModel):
     market_data: MarketDataSettings = Field(default_factory=MarketDataSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     market_state: MarketStateSettings = Field(default_factory=MarketStateSettings)
+    backtest: BacktestSettings = Field(default_factory=BacktestSettings)
 
 
 class BaselineSpec(BaseModel):
@@ -419,7 +442,7 @@ class TemplateRegistry:
             if template.id != path.stem:
                 entry["error"] = f"template id '{template.id}' does not match filename '{path.stem}'"
             elif template.baseline.type not in SUPPORTED_BASELINES:
-                entry["error"] = f"baseline type '{template.baseline.type}' is not implemented in Phase 0"
+                entry["error"] = f"baseline type '{template.baseline.type}' is not implemented"
             elif template.id in self._templates:
                 entry["error"] = f"duplicate template id '{template.id}'"
             else:

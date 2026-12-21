@@ -13,7 +13,7 @@ def test_health(client):
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "ok"
-    assert body["phase"] == 2
+    assert body["phase"] == 3
     assert body["schema_version"] == "1.0.0"
     assert body["service"] == "PREDICTIVE ENGINE"
 
@@ -290,7 +290,11 @@ def test_market_state_and_evaluation_endpoints(client):
     assert r.json()["error"]["code"] == "NO_MARKET_STATE"
     summary = client.get("/api/v1/evaluation/summary")
     assert summary.status_code == 200
-    assert summary.json() == {"available": False, "evaluation": None}
+    body = summary.json()
+    assert body["available"] is False
+    assert body["evaluation"] is None
+    assert body["walk_forward"]["available"] is False
+    assert body["run"]["state"] in ("idle", "done")
 
     connect_ea(client)
     computed = client.post("/api/v1/engine/recompute")
@@ -315,3 +319,85 @@ def test_market_state_and_evaluation_endpoints(client):
     assert evaluation["garch"]["qlike"] is not None
     assert evaluation["ewma"]["qlike"] is not None
     assert evaluation["hmm"]["oos_loglik_per_bar"] is not None
+
+
+def test_evaluation_run_api_end_to_end(client, app):
+    import time
+
+    from core.contracts import validate_document
+
+    connect_ea(client)
+    r = client.post("/api/v1/engine/recompute")
+    assert r.status_code == 200, r.text
+    assert r.json()["action_label"] == "HOLD"
+
+    pre = client.get("/api/v1/evaluation/summary")
+    assert pre.status_code == 200
+    pre_body = pre.json()
+    assert pre_body["walk_forward"]["available"] is False
+    assert pre_body["run"]["state"] in ("idle", "done")
+
+    started = client.post("/api/v1/evaluation/run")
+    assert started.status_code == 202, started.text
+    assert started.json()["status"] == "started"
+
+    body = None
+    for _ in range(150):
+        summary = client.get("/api/v1/evaluation/summary")
+        assert summary.status_code == 200
+        body = summary.json()
+        if body["run"]["state"] in ("done", "error"):
+            break
+        time.sleep(0.1)
+    assert body is not None and body["run"]["state"] == "done", body and body["run"]
+    assert body["run"]["error"] is None
+
+    wf = body["walk_forward"]
+    assert wf["available"] is True
+    assert wf["active_template_id"] == "vol_regime_only"
+    assert wf["verdict"] == "INSUFFICIENT_DATA"
+    assert set(wf["artifacts"].keys()) == {"trend_follow", "vol_regime_only"}
+    assert {row["template_id"] for row in wf["comparison"]} == {"trend_follow", "vol_regime_only"}
+
+    root = app.state.storage.root / "evaluation"
+    assert (root / "latest.json").is_file()
+    assert (root / "comparison.csv").is_file()
+    for name in (
+        "trend_follow_latest.json",
+        "trend_follow_fold_metrics.csv",
+        "trend_follow_trades.csv",
+        "trend_follow_release_gate.csv",
+    ):
+        assert (root / name).is_file(), name
+
+    templates = client.get("/api/v1/templates")
+    assert templates.status_code == 200
+    entries = {t["id"]: t for t in templates.json()["templates"]}
+    assert entries["vol_regime_only"]["release_status"] == "insufficient_data"
+    assert entries["trend_follow"]["release_status"] in ("rejected", "insufficient_data")
+    assert entries["trend_follow"]["evaluation"]["template_id"] == "trend_follow"
+
+    again = client.post("/api/v1/engine/recompute")
+    assert again.status_code == 200, again.text
+    doc = again.json()
+    validate_document("signal", doc)
+    assert doc["preset"]["model_id"] == "stub_rule"
+
+
+def test_settings_template_switch_updates_active(client):
+    settings = client.get("/api/v1/settings").json()["settings"]
+    assert settings["strategy"]["template"] == "vol_regime_only"
+
+    payload = json.loads(json.dumps(settings))
+    payload["strategy"]["template"] = "trend_follow"
+    r = client.put("/api/v1/settings", json=payload)
+    assert r.status_code == 200, r.text
+    assert r.json()["settings"]["strategy"]["template"] == "trend_follow"
+    assert {"path": "strategy.template", "old": "vol_regime_only", "new": "trend_follow"} in r.json()["diff"]
+    assert client.get("/api/v1/templates").json()["active"] == "trend_follow"
+
+    bad = json.loads(json.dumps(payload))
+    bad["strategy"]["template"] = "does_not_exist"
+    r = client.put("/api/v1/settings", json=bad)
+    assert r.status_code == 422
+    assert "strategy.template" in r.json()["error"]["fields"]

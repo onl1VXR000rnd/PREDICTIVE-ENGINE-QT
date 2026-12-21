@@ -1,7 +1,11 @@
-"""EventBus, EaSession, jam pasar, dan SignalEngine (kerangka + scheduler Fase 0).
+"""EventBus, EaSession, jam pasar, dan SignalEngine (Fase 3: L2 fast cutter).
 
-Fase 0 menghasilkan sinyal stub dari template sanity `vol_regime_only`:
-- tidak pernah mengklaim arah (direction selalu UNCERTAIN, action HOLD)
+Fase 3 menambahkan overlay template baseline + release gate:
+- template hanya boleh mengeluarkan sinyal arah (BUY/SELL) bila verdict walk-forward
+  `VALIDATED`; selain itu engine jatuh kembali ke `vol_regime_only` (direction selalu
+  UNCERTAIN, action HOLD) dan melaporkan alasannya di reasons
+- L1 market state (EWMA, GJR-GARCH, HMM, Kalman) tetap melekat pada sinyal
+- keputusan akhir tetap satu-satunya lewat derive_decision (Decision Object)
 - gerbang status tetap ditegakkan: MARKET_CLOSED > INSUFFICIENT_DATA > WAIT_THROTTLE > OK
 - probabilitas adalah base rate 50/50 yang tidak informatif (bukan prediksi)
 """
@@ -19,18 +23,22 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from core import ENGINE_VERSION, PHASE, SCHEMA_VERSION
+from core.backtest import EvaluationService, baseline_directions
 from core.bar_store import BarStore
 from core.broker_profile import BrokerProfileStore
 from core.config import ConfigStore
 from core.contracts import format_offset, format_utc, tf_minutes, validate_document
 from core.data_feed import Bar, DataFeed, floor_utc
 from core.decision import derive_decision
+from core.labeling import atr_series
 from core.market_state import MarketStateAnalyzer, MarketStateStore, _settings_fingerprint
 from core.storage import Storage
 
 PHASE0_MODEL_ID = "stub_rule"
 PHASE0_MODEL_VERSION = "0.1.0"
 PHASE2_FEATURES_VERSION = "1.0.0-l1"
+PHASE3_FEATURES_VERSION = "1.0.0-p3"
+VALIDATED_BASELINES = ("trend_follow",)
 
 
 def utc_now() -> datetime:
@@ -398,6 +406,7 @@ class SignalEngine:
         clock: Callable[[], datetime] = utc_now,
         bar_store: BarStore | None = None,
         profile: BrokerProfileStore | None = None,
+        evaluation: EvaluationService | None = None,
     ) -> None:
         self.store = store
         self.feed = feed
@@ -408,6 +417,14 @@ class SignalEngine:
         self.bar_store = bar_store or BarStore(storage.root)
         self.profile = profile or BrokerProfileStore(store=store, bar_store=self.bar_store, clock=clock)
         self.market_state_store = MarketStateStore(storage.root)
+        self.evaluation = evaluation or EvaluationService(
+            store=store,
+            bar_store=self.bar_store,
+            profile=self.profile,
+            data_dir=storage.root,
+            clock=clock,
+            bus=bus,
+        )
 
         # Serialisasi compute (recompute API vs loop scheduler).
         self._compute_lock = threading.RLock()
@@ -528,6 +545,138 @@ class SignalEngine:
             if self._last_evaluation is not None:
                 return copy.deepcopy(self._last_evaluation)
         return self.market_state_store.latest_evaluation()
+
+    def latest_walk_forward(self) -> dict[str, Any]:
+        return self.evaluation.latest()
+
+    def _template_overlay(
+        self,
+        *,
+        template: Any,
+        symbol: str,
+        timeframe: str,
+        bar_close: datetime,
+        tf_seconds: int,
+        pip_size: float,
+        spread_pips: float,
+        settings: Any,
+        market_doc: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Baseline+probability overlay; falls back to vol_regime_only unless VALIDATED."""
+
+        overlay: dict[str, Any] = {
+            "validated": False,
+            "verdict": "NOT_EVALUATED",
+            "candidate": "NONE",
+            "direction": "UNCERTAIN",
+            "probability": {"up": 0.5, "down": 0.5, "neutral": 0.0},
+            "confidence": 0.0,
+            "ev_net": None,
+            "ev_net_pips": None,
+            "p_tp_before_sl": None,
+            "expected_move": {"pips": 0.0, "atr_ratio": 0.0},
+            "model_id": PHASE0_MODEL_ID,
+            "model_version": PHASE0_MODEL_VERSION,
+        }
+        latest = self.evaluation.latest()
+        report = (latest.get("templates") or {}).get(template.id) if isinstance(latest, dict) else None
+        verdict = report.get("verdict") if isinstance(report, dict) else None
+        overlay["verdict"] = str(verdict) if verdict else "NOT_EVALUATED"
+        if (
+            not isinstance(report, dict)
+            or verdict != "VALIDATED"
+            or report.get("template_version") != template.version
+            or report.get("symbol") != symbol
+            or report.get("timeframe") != timeframe
+            or template.baseline.type not in VALIDATED_BASELINES
+            or pip_size <= 0
+        ):
+            return overlay
+        history = self.bar_store.get_bars(symbol, timeframe, limit=1200)
+        bars = [b for b in history if b.open_time_utc + timedelta(seconds=tf_seconds) <= bar_close]
+        if len(bars) < 20:
+            return overlay
+        candidates = baseline_directions(template, bars, settings.market_state, pip_size=pip_size)
+        candidate = candidates[-1]
+        overlay["validated"] = True
+        overlay["candidate"] = candidate
+        overlay["model_id"] = f"baseline_{template.baseline.type}"
+        overlay["model_version"] = template.version
+
+        closes = [float(b.close) for b in bars]
+        highs = [float(b.high) for b in bars]
+        lows = [float(b.low) for b in bars]
+        atr14 = atr_series(highs, lows, closes, 14)
+        atr50 = atr_series(highs, lows, closes, 50)
+        atr_ratio = 0.0
+        atr_pips = 0.0
+        if atr14[-1] is not None:
+            atr_pips = float(atr14[-1]) / pip_size
+            if atr50[-1] is not None and float(atr50[-1]) > 0:
+                atr_ratio = float(atr14[-1]) / float(atr50[-1])
+
+        live = report.get("probabilities_for_live") or {}
+        if candidate in ("UP", "DOWN"):
+            probs_doc = live.get(candidate) or {}
+            try:
+                up = max(0.0, float(probs_doc.get("up", 1.0 / 3.0)))
+                down = max(0.0, float(probs_doc.get("down", 1.0 / 3.0)))
+                neutral = max(0.0, float(probs_doc.get("neutral", 1.0 / 3.0)))
+            except (TypeError, ValueError):
+                up = down = neutral = 1.0 / 3.0
+            total = up + down + neutral
+            if total <= 0:
+                up = down = neutral = 1.0 / 3.0
+                total = 1.0
+            probs = {
+                "up": round(up / total, 4),
+                "down": round(down / total, 4),
+                "neutral": round(neutral / total, 4),
+            }
+            direction = candidate
+            p_fav = probs["up"] if candidate == "UP" else probs["down"]
+            p_adv = probs["down"] if candidate == "UP" else probs["up"]
+            tp_pips = float(template.labeling.k_tp) * atr_pips
+            sl_pips = float(template.labeling.k_sl) * atr_pips
+            gross = p_fav * tp_pips - p_adv * sl_pips
+            cost_pips = max(0.0, float(spread_pips))
+            ev_net_pips = gross - cost_pips
+            sigma_pips = 0.0
+            if market_doc and market_doc.get("volatility"):
+                sigma_pips = float(market_doc["volatility"].get("forecast_sigma_pips") or 0.0)
+            overlay.update(
+                direction=direction,
+                probability=probs,
+                confidence=round(max(probs["up"], probs["down"]), 4),
+                p_tp_before_sl=round(p_fav, 4),
+                ev_net_pips=round(ev_net_pips, 4),
+                ev_net={
+                    "pips": round(ev_net_pips, 4),
+                    "cost_pips": round(cost_pips, 4),
+                    "gross_pips": round(gross, 4),
+                },
+                expected_move={
+                    "pips": round(sigma_pips if sigma_pips > 0 else atr_pips, 4),
+                    "atr_ratio": round(atr_ratio, 4),
+                },
+            )
+        else:
+            base = live.get("NONE") or live.get("base") or {}
+            try:
+                up = max(0.0, float(base.get("up", 0.5)))
+                down = max(0.0, float(base.get("down", 0.5)))
+                neutral = max(0.0, float(base.get("neutral", 0.0)))
+            except (TypeError, ValueError):
+                up, down, neutral = 0.5, 0.5, 0.0
+            total = up + down + neutral
+            if total <= 0:
+                up, down, neutral, total = 0.5, 0.5, 0.0, 1.0
+            overlay["probability"] = {
+                "up": round(up / total, 4),
+                "down": round(down / total, 4),
+                "neutral": round(neutral / total, 4),
+            }
+        return overlay
 
     def _compute_market_state(
         self,
@@ -820,33 +969,75 @@ class SignalEngine:
                         status = "OK"
                         status_reasons = ["All status gates passed."]
 
-            # ------------------------------------- L1 state + stub decision
-            probability = {"up": 0.5, "down": 0.5, "neutral": 0.0}
-            confidence = 0.0
+            # -------------------------------- L1 state + L2 template overlay
             trend_regime = str(market_doc.get("trend_regime") or "NEUTRAL") if market_doc else "NEUTRAL"
             if trend_regime not in ("BULLISH", "BEARISH", "NEUTRAL"):
                 trend_regime = "NEUTRAL"
-            direction = "UNCERTAIN"
+            overlay: dict[str, Any] = {
+                "validated": False,
+                "verdict": "NOT_EVALUATED",
+                "candidate": "NONE",
+                "direction": "UNCERTAIN",
+                "probability": {"up": 0.5, "down": 0.5, "neutral": 0.0},
+                "confidence": 0.0,
+                "ev_net": None,
+                "ev_net_pips": None,
+                "p_tp_before_sl": None,
+                "expected_move": {"pips": 0.0, "atr_ratio": 0.0},
+                "model_id": PHASE0_MODEL_ID,
+                "model_version": PHASE0_MODEL_VERSION,
+            }
+            if status == "OK":
+                overlay = self._template_overlay(
+                    template=template,
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    bar_close=bar_close,
+                    tf_seconds=tf_seconds,
+                    pip_size=pip_size,
+                    spread_pips=spread_pips,
+                    settings=settings,
+                    market_doc=market_doc,
+                )
+            probability = dict(overlay["probability"])
+            confidence = float(overlay["confidence"])
+            direction = str(overlay["direction"])
             decision = derive_decision(
                 status=status,
                 trend_regime=trend_regime,
                 direction=direction,
                 probability=probability,
                 confidence=confidence,
-                ev_net_pips=None,
+                ev_net_pips=overlay["ev_net_pips"],
                 risk_layer_allow=False,
                 theta_dir=decision_cfg.theta_dir,
                 theta_ev_pips=decision_cfg.theta_ev_pips,
             )
 
             if status == "OK":
-                reasons = [
-                    "Phase 2 L1 market state is attached; the vol_regime_only template still never emits a directional signal.",
-                    f"Probability is an uninformative base rate (up={probability['up']:.2f}, "
-                    f"down={probability['down']:.2f}); direction is UNCERTAIN.",
+                if overlay["validated"]:
+                    if overlay["candidate"] in ("UP", "DOWN"):
+                        reasons = [
+                            f"Template {template.id}@{template.version} is VALIDATED by the walk-forward release gate; "
+                            f"baseline candidate {overlay['candidate']} with p_fav={overlay['p_tp_before_sl']:.2f} "
+                            f"and EV_net={overlay['ev_net_pips']:.2f} pips.",
+                        ]
+                    else:
+                        reasons = [
+                            f"Template {template.id}@{template.version} is VALIDATED by the walk-forward release gate; "
+                            "the baseline rule returned NONE on this bar.",
+                        ]
+                else:
+                    reasons = [
+                        f"Template {template.id}@{template.version} release-gate verdict is {overlay['verdict']}; "
+                        "the engine runs the vol_regime_only fallback (no directional signals).",
+                        f"Probability is an uninformative base rate (up={probability['up']:.2f}, "
+                        f"down={probability['down']:.2f}); direction is UNCERTAIN.",
+                    ]
+                reasons.append(
                     f"Spread {spread_pips:.2f} pips is within the {risk.spread_max_pips:.2f} pips limit; "
-                    f"{bars_available} bars available (required {bars_required}).",
-                ]
+                    f"{bars_available} bars available (required {bars_required})."
+                )
                 if market_doc is not None and market_doc.get("volatility") and market_doc.get("regime"):
                     vol = market_doc["volatility"]
                     reg = market_doc["regime"]
@@ -868,7 +1059,7 @@ class SignalEngine:
             bar_close_iso = format_utc(bar_close)
             idempotency_key = (
                 f"{symbol}|{timeframe}|{bar_close_iso}|{template.id}@{template.version}|"
-                f"{PHASE0_MODEL_ID}@{PHASE0_MODEL_VERSION}"
+                f"{overlay['model_id']}@{overlay['model_version']}"
             )
             id_hash = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:8]
             signal_id = f"{symbol}-{timeframe}-{bar_close_iso}-{id_hash}"
@@ -881,7 +1072,8 @@ class SignalEngine:
             last_bar_iso = format_utc(last_bar.open_time_utc) if last_bar is not None else "none"
             identity = (
                 f"{symbol}|{timeframe}|bars={bars_available}|last_bar_open={last_bar_iso}|"
-                f"features={PHASE2_FEATURES_VERSION}"
+                f"features={PHASE3_FEATURES_VERSION}|template={template.id}@{template.version}|"
+                f"verdict={overlay['verdict']}"
             )
             data_hash = "sha256:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
@@ -914,8 +1106,8 @@ class SignalEngine:
                 "preset": {
                     "template_id": template.id,
                     "template_version": template.version,
-                    "model_id": PHASE0_MODEL_ID,
-                    "model_version": PHASE0_MODEL_VERSION,
+                    "model_id": overlay["model_id"],
+                    "model_version": overlay["model_version"],
                 },
                 "status": decision.status,
                 "status_reasons": status_reasons,
@@ -926,9 +1118,9 @@ class SignalEngine:
                 "action": decision.action,
                 "action_label": decision.action_label,
                 "gate": decision.gate,
-                "expected_move": {"pips": 0.0, "atr_ratio": 0.0},
-                "ev_net": None,
-                "p_tp_before_sl": None,
+                "expected_move": dict(overlay["expected_move"]),
+                "ev_net": copy.deepcopy(overlay["ev_net"]),
+                "p_tp_before_sl": overlay["p_tp_before_sl"],
                 "volatility": copy.deepcopy(market_doc.get("volatility")) if market_doc else None,
                 "regime": copy.deepcopy(market_doc.get("regime")) if market_doc else None,
                 "trend": copy.deepcopy(market_doc.get("trend")) if market_doc else None,
@@ -938,8 +1130,12 @@ class SignalEngine:
                 "data_hash": data_hash,
                 "diagnostics": {
                     "latency_ms": latency_ms,
-                    "features_version": PHASE2_FEATURES_VERSION,
-                    "notes": ["phase_2_l1_market_state", "stub_decision_template"],
+                    "features_version": PHASE3_FEATURES_VERSION,
+                    "notes": [
+                        "phase_3_l2_fast_cutter",
+                        f"template_verdict={overlay['verdict']}",
+                        "baseline_directional" if overlay["validated"] else "vol_regime_only_fallback",
+                    ],
                 },
             }
 

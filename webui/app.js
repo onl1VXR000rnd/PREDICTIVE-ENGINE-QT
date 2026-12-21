@@ -120,6 +120,10 @@
     evaluation: null,
     evaluationError: null,
     evaluationLoading: false,
+    walkForward: null,
+    evalRun: null,
+    evalRunTimer: null,
+    evalStarting: false,
     overviewLoaded: false,
     overviewBusy: false,
     recentSignals: [],
@@ -446,11 +450,45 @@
     state.evaluationLoading = false;
     if (res.ok) {
       state.evaluation = res.data && res.data.available ? res.data.evaluation : null;
+      state.walkForward = (res.data && res.data.walk_forward) || null;
+      state.evalRun = (res.data && res.data.run) || null;
       state.evaluationError = null;
     } else {
       state.evaluationError = res.error;
     }
+    scheduleEvalPoll();
     if (state.activeTab === 'evaluation') renderEvaluation();
+  }
+
+  function scheduleEvalPoll() {
+    if (state.evalRunTimer) {
+      clearTimeout(state.evalRunTimer);
+      state.evalRunTimer = null;
+    }
+    const running = state.evalRun && state.evalRun.state === 'running';
+    if (!running) return;
+    state.evalRunTimer = setTimeout(async () => {
+      state.evalRunTimer = null;
+      await loadTemplates();
+      await loadEvaluation();
+    }, 900);
+  }
+
+  async function runEvaluation() {
+    if (state.evalStarting) return;
+    state.evalStarting = true;
+    const res = await api('api/v1/evaluation/run', { method: 'POST' });
+    state.evalStarting = false;
+    if (res.ok) {
+      state.evalRun = res.data && res.data.run ? res.data.run : { state: 'running', progress: 0, stage: 'starting' };
+      showToast('Walk-forward evaluation started.', 'ok');
+    } else if (res.error && res.error.code === 'EVALUATION_RUNNING') {
+      showToast('Evaluation is already running; waiting for it to finish.', 'warn');
+    } else {
+      showToast('Evaluation failed to start: ' + errorText(res.error), 'error');
+    }
+    if (state.activeTab === 'evaluation') renderEvaluation();
+    await loadEvaluation();
   }
 
   async function refreshOverview() {
@@ -1124,9 +1162,24 @@
     });
     let html = '<h3 class="settings-section-title">' + escapeHtml(section.title) + '</h3>' +
       '<p class="settings-section-desc">' + escapeHtml(section.desc) + '</p>';
-    html += banner('info', 'Phase 1 shows settings read-only. The interactive editor arrives in Phase 2; the active symbol, timeframe and template can be changed from the title bar.');
+    html += banner('info', 'Settings are read-only here; the active symbol, timeframe and template can be changed from the title bar or the template dropdown below.');
     if (section.keys.indexOf('general') >= 0) {
       html += '<p class="block-title">Read-only fields</p>' + kvRows([['general.host (locked)', '127.0.0.1'], ['general.port (locked)', '8089']]);
+    }
+    if (section.keys.indexOf('strategy') >= 0 && state.settings && state.settings.strategy) {
+      const curTpl = state.settings.strategy.template || '';
+      const tpls = (state.templates || []).filter((t) => t.valid);
+      let options = '';
+      tpls.forEach((t) => {
+        const verdict = t.release_status || 'not_evaluated';
+        options += '<option value="' + escapeHtml(t.id) + '"' + (t.id === curTpl ? ' selected' : '') + '>' +
+          escapeHtml(t.id + ' v' + t.version + ' (' + verdict + ')') + '</option>';
+      });
+      if (curTpl && !tpls.some((t) => t.id === curTpl)) {
+        options += '<option value="' + escapeHtml(curTpl) + '" selected>' + escapeHtml(curTpl) + ' (not loaded)</option>';
+      }
+      html += '<div class="form-row"><label for="settings-template">Strategy template</label>' +
+        '<select class="select" id="settings-template" aria-label="Strategy template">' + (options || '<option value="">No template</option>') + '</select></div>';
     }
     html += kvRows(rows);
     el.innerHTML = html;
@@ -1439,17 +1492,129 @@
       }
     }
     if (wfEl) {
-      if (ev && ev.window) {
-        const w = ev.window;
-        wfEl.innerHTML = kvRows([
-          ['Returns total', String(w.returns_total)],
-          ['Eval start index', String(w.eval_start_index)],
-          ['Eval window bars', String(w.eval_window_bars)],
-          ['Refit interval bars', String(w.refit_interval_bars)],
-          ['Protocol', 'Forecast at t uses bars <= t-1 (no lookahead)'],
-        ]);
+      const wf = state.walkForward;
+      const run = state.evalRun || {};
+      const runState = run.state || 'idle';
+      const progress = typeof run.progress === 'number' ? run.progress : 0;
+      const wfMeta = $('eval-wf-meta');
+      let runHtml = '';
+      if (runState === 'running') {
+        runHtml = '<div class="banner info" role="status">Running walk-forward evaluation: ' + escapeHtml(run.stage || 'working') + ' (' + progress + '%)</div>';
+      } else if (runState === 'error') {
+        runHtml = banner('error', 'Evaluation failed: ' + escapeHtml(run.error || 'unknown error'), 'eval-retry');
+      }
+      if (wfMeta) {
+        wfMeta.textContent = wf && wf.generated_utc ? ('as of ' + wf.generated_utc) : 'Phase 3';
+      }
+      if (!wf || !wf.available) {
+        wfEl.innerHTML = runHtml + plannedNote(
+          'No walk-forward report yet',
+          'Press "Run evaluation" to compute the purge+embargo walk-forward report (Brier, log-loss, BSS, ECE, PF, Sharpe, max drawdown, win rate) and the release gate for every template.'
+        );
       } else {
-        wfEl.innerHTML = plannedNote('No walk-forward run yet', 'The L1 walk-forward evaluation is computed from closed bars on recompute or bar close.');
+        let html = runHtml;
+        const active = wf.active;
+        const cmp = wf.comparison || [];
+        if (active) {
+          const overall = active.overall || {};
+          const gate = active.release_gate || {};
+          const verdict = active.verdict || gate.verdict || 'INSUFFICIENT_DATA';
+          const verdictCls = verdict === 'VALIDATED' ? 'ok' : (verdict === 'REJECTED' ? 'error' : 'warn');
+          html += '<div class="panel-head" style="border:0;padding-left:0;padding-right:0"><span>Active template: ' +
+            escapeHtml(active.template_id) + ' v' + escapeHtml(active.template_version) + ' (' + escapeHtml(active.baseline_type) + ')</span>' +
+            badge(verdict, verdictCls) + '</div>';
+          const hold = active.holdout || {};
+          const holdTxt = hold.evaluated
+            ? ('evaluated, PF ' + fmtNum((hold.metrics || {}).profit_factor || 0, 3) + (hold.from_cache ? ' (frozen cache)' : ''))
+            : ('not evaluated: ' + (hold.reason || '-'));
+          html += kvRows([
+            ['OOS samples', String(overall.n_samples || 0)],
+            ['OOS trades', String(overall.n_trades || 0)],
+            ['Win rate / base rate', fmtPct(overall.win_rate || 0) + ' / ' + fmtPct(overall.base_rate || 0)],
+            ['Profit factor', overall.profit_factor !== null && overall.profit_factor !== undefined ? fmtNum(overall.profit_factor, 3) : '-'],
+            ['Daily Sharpe (ann.)', fmtNum(overall.sharpe || 0, 3)],
+            ['Sortino', fmtNum(overall.sortino || 0, 3)],
+            ['Max drawdown', fmtNum(overall.max_drawdown_pct || 0, 2) + '%'],
+            ['Avg net trade', fmtNum(overall.avg_trade_pips || 0, 2) + ' pips'],
+            ['Brier / base', fmtNum(overall.brier || 0, 4) + ' / ' + fmtNum(overall.brier_base || 0, 4)],
+            ['Brier skill score', overall.brier_skill_score !== null && overall.brier_skill_score !== undefined ? fmtNum(overall.brier_skill_score, 4) : '-'],
+            ['ECE', overall.ece !== null && overall.ece !== undefined ? fmtNum(overall.ece, 4) : '-'],
+            ['Holdout', holdTxt],
+            ['Generated', wf.generated_utc || '-'],
+          ]);
+          const eq = active.equity_curve || [];
+          if (eq.length >= 2) {
+            html += '<p class="block-title">Equity curve (risk ' +
+              fmtNum((active.protocol || {}).risk_per_trade_pct || 0, 2) + '% per trade)</p>' +
+              sparklineSvg(eq, 'equity', 'var(--accent)');
+          }
+          html += '<p class="block-title">Release gate criteria</p>' +
+            '<table class="data-table"><thead><tr><th>CRITERION</th><th>SCOPE</th><th>ACTUAL</th><th>RULE</th><th>PASS</th></tr></thead><tbody>';
+          (gate.criteria || []).forEach((c) => {
+            const actualTxt = c.actual === null || c.actual === undefined ? '-' : fmtNum(c.actual, 4);
+            const ruleTxt = (c.comparator || '') + ' ' + (c.threshold === null || c.threshold === undefined ? '-' : c.threshold);
+            html += '<tr><td>' + escapeHtml(c.label || c.id) + (c.note ? ' (' + escapeHtml(c.note) + ')' : '') + '</td>' +
+              '<td>' + escapeHtml(c.scope || '') + '</td><td>' + actualTxt + '</td><td>' + escapeHtml(ruleTxt) + '</td>' +
+              '<td>' + (c.passed ? badge('PASS', 'ok') : badge('FAIL', 'error')) + '</td></tr>';
+          });
+          html += '</tbody></table>';
+          const folds = active.folds || [];
+          if (folds.length) {
+            html += '<p class="block-title">Walk-forward folds (purge ' + String((active.protocol || {}).purge_bars || 0) +
+              ' bars, embargo ' + String((active.protocol || {}).embargo_bars || 0) + ' bars)</p>' +
+              '<table class="data-table"><thead><tr><th>FOLD</th><th>TEST RANGE</th><th>SAMPLES</th><th>TRADES</th><th>PF</th><th>SHARPE</th><th>MAX DD</th><th>WIN</th><th>BRIER</th><th>ECE</th></tr></thead><tbody>';
+            folds.forEach((f) => {
+              const m = f.metrics || {};
+              html += '<tr><td>' + escapeHtml(String(f.fold)) + '</td>' +
+                '<td>' + escapeHtml((f.test_start_utc || '-') + ' .. ' + (f.test_end_utc || '-')) + '</td>' +
+                '<td>' + escapeHtml(String(m.n_samples || 0)) + '</td>' +
+                '<td>' + escapeHtml(String(m.n_trades || 0)) + '</td>' +
+                '<td>' + fmtNum(m.profit_factor || 0, 3) + '</td>' +
+                '<td>' + fmtNum(m.sharpe || 0, 3) + '</td>' +
+                '<td>' + fmtNum(m.max_drawdown_pct || 0, 2) + '%</td>' +
+                '<td>' + fmtPct(m.win_rate || 0) + '</td>' +
+                '<td>' + fmtNum(m.brier || 0, 4) + '</td>' +
+                '<td>' + fmtNum(m.ece || 0, 4) + '</td></tr>';
+            });
+            html += '</tbody></table>';
+          }
+          const warnings = gate.warnings || [];
+          if (warnings.length) {
+            html += '<p class="block-title">Warnings</p><ul class="list-plain">' +
+              warnings.map((w) => '<li>' + escapeHtml(w) + '</li>').join('') + '</ul>';
+          }
+        } else {
+          html += plannedNote('Active template has no report', 'The active template id is not present in the evaluation results.');
+        }
+        if (cmp.length) {
+          html += '<p class="block-title">Template comparison</p>' +
+            '<table class="data-table"><thead><tr><th>TEMPLATE</th><th>BASELINE</th><th>VERDICT</th><th>TRADES</th><th>PF</th><th>SHARPE</th><th>MAX DD</th><th>WIN</th><th>BRIER</th><th>BSS</th><th>ECE</th></tr></thead><tbody>';
+          cmp.forEach((row) => {
+            const vCls = row.verdict === 'VALIDATED' ? 'ok' : (row.verdict === 'REJECTED' ? 'error' : 'warn');
+            html += '<tr><td>' + escapeHtml(row.template_id) + '</td><td>' + escapeHtml(row.baseline_type || '-') + '</td>' +
+              '<td>' + badge(row.verdict || 'INSUFFICIENT_DATA', vCls) + '</td>' +
+              '<td>' + escapeHtml(String(row.n_trades || 0)) + '</td>' +
+              '<td>' + fmtNum(row.profit_factor || 0, 3) + '</td>' +
+              '<td>' + fmtNum(row.sharpe || 0, 3) + '</td>' +
+              '<td>' + fmtNum(row.max_drawdown_pct || 0, 2) + '%</td>' +
+              '<td>' + fmtPct(row.win_rate || 0) + '</td>' +
+              '<td>' + fmtNum(row.brier || 0, 4) + '</td>' +
+              '<td>' + (row.brier_skill_score !== null && row.brier_skill_score !== undefined ? fmtNum(row.brier_skill_score, 4) : '-') + '</td>' +
+              '<td>' + fmtNum(row.ece || 0, 4) + '</td></tr>';
+          });
+          html += '</tbody></table>';
+        }
+        const art = wf.artifacts || {};
+        const artRows = [];
+        Object.keys(art).forEach((tid) => {
+          const a = art[tid] || {};
+          if (a.folds_csv) artRows.push([tid, a.json + ' | ' + a.folds_csv + ' | ' + a.trades_csv + ' | ' + a.release_gate_csv]);
+        });
+        if (artRows.length) {
+          html += '<p class="block-title">Artifacts (JSON / CSV)</p>' + kvRows(artRows);
+        }
+        wfEl.innerHTML = html;
+        animateFills(wfEl);
       }
     }
     if (!tplEl) return;
@@ -1467,16 +1632,19 @@
       return;
     }
     let validCount = 0;
-    let html = '<table class="data-table"><thead><tr><th>ID</th><th>NAME</th><th>VERSION</th><th>BASELINE</th><th>STATUS</th><th>VALID</th><th>ERROR</th></tr></thead><tbody>';
+    let html = '<table class="data-table"><thead><tr><th>ID</th><th>NAME</th><th>VERSION</th><th>BASELINE</th><th>STATUS</th><th>RELEASE</th><th>VALID</th><th>ERROR</th></tr></thead><tbody>';
     items.forEach((t) => {
       if (t.valid) validCount += 1;
       const isActive = t.id === state.templatesActive;
+      const rel = t.release_status || 'not_evaluated';
+      const relCls = rel === 'validated' ? 'ok' : (rel === 'rejected' ? 'error' : 'warn');
       html += '<tr>' +
         '<td>' + escapeHtml(t.id) + (isActive ? ' ' + badge('ACTIVE', 'accent') : '') + '</td>' +
         '<td>' + escapeHtml(t.name) + '</td>' +
         '<td>' + escapeHtml(t.version) + '</td>' +
         '<td>' + escapeHtml(t.baseline_type) + '</td>' +
         '<td>' + escapeHtml(t.status) + '</td>' +
+        '<td>' + badge(String(rel).toUpperCase(), relCls) + '</td>' +
         '<td>' + (t.valid ? badge('YES', 'ok') : badge('NO', 'error')) + '</td>' +
         '<td>' + escapeHtml(t.error || '-') + '</td>' +
         '</tr>';
@@ -1882,6 +2050,9 @@
         await loadEvaluation();
         renderEvaluation();
         break;
+      case 'eval-run':
+        await runEvaluation();
+        break;
       case 'logs-retry':
         state.logInitial.loaded = false;
         state.logInitial.error = null;
@@ -2022,6 +2193,15 @@
       const value = event.target.value;
       applyContextChange((cfg) => { cfg.strategy.template = value; }, 'template ' + value);
     });
+    const settingsBody = $('settings-body');
+    if (settingsBody) {
+      settingsBody.addEventListener('change', (event) => {
+        if (event.target && event.target.id === 'settings-template') {
+          const value = event.target.value;
+          applyContextChange((cfg) => { cfg.strategy.template = value; }, 'template ' + value);
+        }
+      });
+    }
 
     $('sig-filters').addEventListener('submit', (event) => {
       event.preventDefault();

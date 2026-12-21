@@ -111,3 +111,24 @@ def test_launcher_exists_and_supports_flags():
     assert "uvicorn" in src
     config_src = (REPO_ROOT / "core" / "config.py").read_text(encoding="utf-8")
     assert "port is locked to" in config_src
+
+
+def test_phase3_webui_walk_forward_assets():
+    index_html = (WEBUI / "index.html").read_text(encoding="utf-8")
+    app_js = (WEBUI / "app.js").read_text(encoding="utf-8")
+    styles = (WEBUI / "styles.css").read_text(encoding="utf-8")
+
+    for marker in ("btn-run-eval", "eval-walkforward", "eval-wf-meta", "Phase 3"):
+        assert marker in index_html, marker
+    for marker in (
+        "api/v1/evaluation/run",
+        "runEvaluation",
+        "settings-template",
+        "walk_forward",
+        "Release gate criteria",
+        "Template comparison",
+        "release_status",
+    ):
+        assert marker in app_js, marker
+    for marker in (".panel-actions", ".wf-equity"):
+        assert marker in styles, marker

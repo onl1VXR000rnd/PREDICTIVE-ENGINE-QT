@@ -1057,3 +1057,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
   }
   .skeleton::after { display: none; }
 }
+
+/* -------------------------------------------------------------- phase 3 */
+.panel-actions { display: inline-flex; align-items: center; gap: var(--sp-2); }
+.form-row { display: flex; flex-direction: column; gap: var(--sp-1); margin-bottom: var(--sp-3); max-width: 480px; }
+.form-row label { font-size: var(--fs-11); color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.04em; }
+.list-plain { margin: 0 0 var(--sp-2) 0; padding-left: 16px; color: var(--text-dim); font-size: var(--fs-12); }
+.wf-equity { width: 100%; height: 72px; display: block; }
