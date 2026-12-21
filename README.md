@@ -8,31 +8,33 @@ or modifies orders.**
 
 Full design: `docs/PREDICTIVE-ENGINE_BLUEPRINT.md`.
 
-## Current status: Phase 0 - Foundation & Contracts
+## Current status: Phase 2 - L1 Market State
 
-Phase 0 ships the contracts, the engine skeleton, the WebUI shell and the EA
-Connector v0.
+Phases 0-2 ship the contracts, the engine skeleton, the L0 data layer (Parquet +
+DuckDB bar store, FixtureFeed/MT5Feed, session calendar) and the L1 market-state
+models (EWMA volatility baseline, GJR-GARCH(1,1) forecast, 3-state Gaussian HMM
+regime probabilities, Kalman local linear trend). Every bar-close signal carries
+`volatility`, `regime` and `trend`, and L1 out-of-sample metrics (QLIKE/MSE vs
+EWMA, HMM OOS log-likelihood) are persisted to DuckDB and JSON.
 
 | Component | Path | Notes |
 |---|---|---|
 | Contract schemas (v1.0.0) | `schemas/*.schema.json` | `signal`, `ea_snapshot`, `broker_profile`, `event` |
-| Engine | `core/` | `config.py`, `contracts.py`, `decision.py`, `data_feed.py`, `storage.py`, `signal_engine.py`, `server.py` |
-| Launcher | `StartPredictiveEngine.py` | Single command starts API + WebUI |
-| WebUI | `webui/` | Vanilla HTML/CSS/JS, vendored Tailwind browser build, local SVG icons, fixed 2560x1440 layout |
+| Engine | `core/` | `config.py`, `contracts.py`, `decision.py`, `data_feed.py`, `bar_store.py`, `mt5_feed.py`, `broker_profile.py`, `market_state.py`, `storage.py`, `signal_engine.py`, `server.py` |
+| Launcher | `StartPredictiveEngine.py` | Single command starts API + WebUI on fixed port 8089 |
+| WebUI | `webui/` | Vanilla HTML/CSS/JS, vendored Tailwind browser build, local SVG icons, fixed 2560x1440 layout; Overview market-state panel + L1 evaluation panel |
 | EA Connector v0 | `PES_EA_Connector/Predictive_Engine_Connector.mq5` | Handshake, heartbeat, snapshot, signal polling (409/404), HUD, alerts |
-| Config | `config/settings.yaml`, `config/templates/vol_regime_only.json`, `config/sessions_default.json`, `config/ea_indicators.json` | Validated on load and on every settings update |
-| Tests | `tests/` | `pytest` suite covering schemas, decision derivation, config validation, API flow, gating |
+| Config | `config/settings.yaml`, `config/templates/vol_regime_only.json`, `config/sessions_default.json`, `config/ea_indicators.json` | Validated on load and on every settings update; `market_state` section holds L1 parameters |
+| Tests | `tests/` | `pytest` suite covering schemas, decision derivation, config validation, API flow, gating, L0 data layer, L1 models and evaluation |
 
-What Phase 0 does **not** do yet:
+What Phase 2 does **not** do yet:
 
 - No live MT5 data feed. The engine runs on `FixtureFeed`, a deterministic price
   fixture (fixed anchor in tests, rolling clock in the launcher).
-- The baseline `vol_regime_only` is a sanity stub: it returns `HOLD` / `WAIT` with
-  50/50 probabilities and the reason `phase_0_stub`. It never emits `BUY` or `SELL`.
-- No ML model, no volatility/regime/Kalman features (Phase 2), no walk-forward
-  evaluation (Phase 3-4).
-- The Settings tab is read-only in Phase 0; the active symbol, timeframe and
-  template can be changed from the title bar (writes settings via the API).
+- The baseline `vol_regime_only` is still a sanity stub: it returns `HOLD` / `WAIT`
+  with 50/50 probabilities and never emits `BUY` or `SELL`. L1 market state is
+  attached to every signal without changing the directional decision.
+- No trained baseline/ML direction model or purged walk-forward folds (Phase 3+).
 
 ## Requirements
 

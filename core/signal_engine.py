@@ -25,11 +25,12 @@ from core.config import ConfigStore
 from core.contracts import format_offset, format_utc, tf_minutes, validate_document
 from core.data_feed import Bar, DataFeed, floor_utc
 from core.decision import derive_decision
+from core.market_state import MarketStateAnalyzer, MarketStateStore, _settings_fingerprint
 from core.storage import Storage
 
 PHASE0_MODEL_ID = "stub_rule"
 PHASE0_MODEL_VERSION = "0.1.0"
-PHASE0_FEATURES_VERSION = "0.0.0-phase0"
+PHASE2_FEATURES_VERSION = "1.0.0-l1"
 
 
 def utc_now() -> datetime:
@@ -406,6 +407,7 @@ class SignalEngine:
         self._clock = clock
         self.bar_store = bar_store or BarStore(storage.root)
         self.profile = profile or BrokerProfileStore(store=store, bar_store=self.bar_store, clock=clock)
+        self.market_state_store = MarketStateStore(storage.root)
 
         # Serialisasi compute (recompute API vs loop scheduler).
         self._compute_lock = threading.RLock()
@@ -421,6 +423,8 @@ class SignalEngine:
         self._last_cycle_utc: datetime | None = None
         self._last_data_quality: dict[str, Any] | None = None
         self._last_market: dict[str, Any] | None = None
+        self._last_market_state: dict[str, Any] | None = None
+        self._last_evaluation: dict[str, Any] | None = None
 
     # ------------------------------------------------------------- lifecycle
     @property
@@ -512,6 +516,83 @@ class SignalEngine:
     def last_sync(self) -> dict[str, Any] | None:
         with self._state_lock:
             return copy.deepcopy(self._last_sync) if self._last_sync is not None else None
+
+    def latest_market_state(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            if self._last_market_state is not None:
+                return copy.deepcopy(self._last_market_state)
+        return self.market_state_store.latest_state()
+
+    def latest_evaluation(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            if self._last_evaluation is not None:
+                return copy.deepcopy(self._last_evaluation)
+        return self.market_state_store.latest_evaluation()
+
+    def _compute_market_state(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        bar_close: datetime,
+        tf_seconds: int,
+        pip_size: float,
+        settings: Any,
+        now: datetime,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        cfg = settings.market_state
+        bar_close_iso = format_utc(bar_close)
+        fingerprint = _settings_fingerprint(cfg)
+        cached = self.market_state_store.get_state(symbol, timeframe, bar_close_iso)
+        bars: list[Any] | None = None
+        if cached is not None and cached.get("diagnostics", {}).get("settings_fingerprint") == fingerprint:
+            state_doc = cached
+        else:
+            limit = max(cfg.garch_window_bars, cfg.hmm_window_bars, cfg.kalman_window_bars) + 5
+            history = self.bar_store.get_bars(symbol, timeframe, limit=limit)
+            bars = [
+                bar
+                for bar in history
+                if bar.open_time_utc + timedelta(seconds=tf_seconds) <= bar_close
+            ]
+            if len(bars) < cfg.garch_min_observations:
+                state_doc = None
+            else:
+                state_doc = MarketStateAnalyzer(cfg).analyze(
+                    bars,
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    pip_size=pip_size,
+                    horizon_bars=settings.symbol.horizon_bars,
+                    generated_utc=now,
+                )
+                self.market_state_store.write_state(state_doc)
+
+        evaluation_doc: dict[str, Any] | None = None
+        if state_doc is not None:
+            cached_eval = self.market_state_store.get_evaluation(symbol, timeframe, bar_close_iso)
+            if cached_eval is not None and cached_eval.get("settings_fingerprint") == fingerprint:
+                evaluation_doc = cached_eval
+            else:
+                if bars is None:
+                    limit = max(cfg.garch_window_bars, cfg.hmm_window_bars, cfg.kalman_window_bars) + 5
+                    history = self.bar_store.get_bars(symbol, timeframe, limit=limit)
+                    bars = [
+                        bar
+                        for bar in history
+                        if bar.open_time_utc + timedelta(seconds=tf_seconds) <= bar_close
+                    ]
+                evaluation_doc = MarketStateAnalyzer(cfg).evaluate(
+                    bars,
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    generated_utc=now,
+                )
+                self.market_state_store.write_evaluation(evaluation_doc)
+        with self._state_lock:
+            self._last_market_state = state_doc
+            self._last_evaluation = evaluation_doc
+        return state_doc, evaluation_doc
 
     def broker_profile(self, now: datetime | None = None) -> dict[str, Any]:
         return self.profile.build(now=now)
@@ -636,6 +717,7 @@ class SignalEngine:
                     fresh = abs((last_close - bar_close).total_seconds()) <= 1.0 and age_seconds <= 2 * tf_seconds
 
             spread_pips = float(self.feed.spread_pips(symbol))
+            pip_size = 0.0
             if snapshot is not None and ea_online:
                 try:
                     snap_sym = str(snapshot["symbol"]["name"])
@@ -647,13 +729,41 @@ class SignalEngine:
                         ask = float(snapshot["chart"]["ask"])
                         if pip > 0 and ask >= bid:
                             spread_pips = (ask - bid) / pip
+                            pip_size = pip
                 except (KeyError, TypeError, ValueError, ZeroDivisionError):
                     pass
+            if pip_size <= 0:
+                feed_digits = int(getattr(self.feed, "digits", 2))
+                feed_point = float(getattr(self.feed, "point", 0.01))
+                pip_size = pip_size_from_point(feed_point, feed_digits) if feed_point > 0 else 0.0001
             spread_pips = round(max(0.0, spread_pips), 2)
             spread_ok = spread_pips <= risk.spread_max_pips
             if snapshot is not None:
                 self.profile.record_snapshot(snapshot, now)
             self.profile.record_spread(now, spread_pips)
+
+            # ------------------------------------------------- L1 market state
+            market_doc: dict[str, Any] | None = None
+            if connected and pip_size > 0:
+                try:
+                    market_doc, _ = self._compute_market_state(
+                        symbol=symbol,
+                        timeframe=timeframe,
+                        bar_close=bar_close,
+                        tf_seconds=tf_seconds,
+                        pip_size=pip_size,
+                        settings=settings,
+                        now=now,
+                    )
+                except Exception as exc:
+                    self.bus.publish(
+                        "WARN",
+                        "market_state.failed",
+                        f"L1 market state failed: {type(exc).__name__}: {exc}",
+                        symbol=symbol,
+                        timeframe=timeframe,
+                    )
+                    market_doc = None
 
             missing: list[str] = []
             if not connected:
@@ -710,10 +820,12 @@ class SignalEngine:
                         status = "OK"
                         status_reasons = ["All status gates passed."]
 
-            # ------------------------------------------- Phase 0 stub decision
+            # ------------------------------------- L1 state + stub decision
             probability = {"up": 0.5, "down": 0.5, "neutral": 0.0}
             confidence = 0.0
-            trend_regime = "NEUTRAL"
+            trend_regime = str(market_doc.get("trend_regime") or "NEUTRAL") if market_doc else "NEUTRAL"
+            if trend_regime not in ("BULLISH", "BEARISH", "NEUTRAL"):
+                trend_regime = "NEUTRAL"
             direction = "UNCERTAIN"
             decision = derive_decision(
                 status=status,
@@ -729,12 +841,24 @@ class SignalEngine:
 
             if status == "OK":
                 reasons = [
-                    "Phase 1 L0 data pipeline: the vol_regime_only template never emits a directional signal.",
+                    "Phase 2 L1 market state is attached; the vol_regime_only template still never emits a directional signal.",
                     f"Probability is an uninformative base rate (up={probability['up']:.2f}, "
                     f"down={probability['down']:.2f}); direction is UNCERTAIN.",
                     f"Spread {spread_pips:.2f} pips is within the {risk.spread_max_pips:.2f} pips limit; "
                     f"{bars_available} bars available (required {bars_required}).",
                 ]
+                if market_doc is not None and market_doc.get("volatility") and market_doc.get("regime"):
+                    vol = market_doc["volatility"]
+                    reg = market_doc["regime"]
+                    trend = market_doc.get("trend") or {}
+                    reasons.append(
+                        f"L1 state: {vol['method']} sigma {vol['forecast_sigma_pips']:.2f} pips over "
+                        f"{vol['horizon_bars']} bars; regime {reg['label']} "
+                        f"(calm={reg['calm']:.2f}, active={reg['active']:.2f}, stress={reg['stress']:.2f}); "
+                        f"Kalman trend {trend_regime} (z={float(trend.get('z_score', 0.0)):.2f})."
+                    )
+                else:
+                    reasons.append("L1 market state unavailable: not enough closed bars for model fits.")
             else:
                 reasons = list(status_reasons) + [
                     "No directional signal is emitted while the status gate is not OK."
@@ -757,7 +881,7 @@ class SignalEngine:
             last_bar_iso = format_utc(last_bar.open_time_utc) if last_bar is not None else "none"
             identity = (
                 f"{symbol}|{timeframe}|bars={bars_available}|last_bar_open={last_bar_iso}|"
-                f"features={PHASE0_FEATURES_VERSION}"
+                f"features={PHASE2_FEATURES_VERSION}"
             )
             data_hash = "sha256:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
@@ -805,17 +929,17 @@ class SignalEngine:
                 "expected_move": {"pips": 0.0, "atr_ratio": 0.0},
                 "ev_net": None,
                 "p_tp_before_sl": None,
-                "volatility": None,
-                "regime": None,
-                "trend": None,
+                "volatility": copy.deepcopy(market_doc.get("volatility")) if market_doc else None,
+                "regime": copy.deepcopy(market_doc.get("regime")) if market_doc else None,
+                "trend": copy.deepcopy(market_doc.get("trend")) if market_doc else None,
                 "risk": None,
                 "data_quality": data_quality,
                 "reasons": reasons,
                 "data_hash": data_hash,
                 "diagnostics": {
                     "latency_ms": latency_ms,
-                    "features_version": PHASE0_FEATURES_VERSION,
-                    "notes": ["phase_1_l0_data", "stub_decision_template"],
+                    "features_version": PHASE2_FEATURES_VERSION,
+                    "notes": ["phase_2_l1_market_state", "stub_decision_template"],
                 },
             }
 

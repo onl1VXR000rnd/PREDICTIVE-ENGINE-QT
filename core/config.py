@@ -231,6 +231,44 @@ class LoggingSettings(BaseModel):
     retain_days: int = Field(default=14, ge=1, le=365)
 
 
+class MarketStateSettings(BaseModel):
+    """Phase 2 (L1) market-state model parameters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ewma_lambda: float = Field(default=0.94, ge=0.80, le=0.995)
+    garch_window_bars: int = Field(default=750, ge=100, le=50000)
+    garch_min_observations: int = Field(default=250, ge=80, le=5000)
+    garch_refit_interval_bars: int = Field(default=48, ge=1, le=1000)
+    hmm_window_bars: int = Field(default=500, ge=80, le=50000)
+    hmm_min_observations: int = Field(default=120, ge=80, le=5000)
+    hmm_refit_interval_bars: int = Field(default=96, ge=1, le=1000)
+    hmm_n_iter: int = Field(default=60, ge=10, le=500)
+    kalman_window_bars: int = Field(default=750, ge=30, le=50000)
+    kalman_q_level: float = Field(default=1e-5, gt=0.0, le=1.0)
+    kalman_q_slope: float = Field(default=1e-8, gt=0.0, le=1.0)
+    kalman_r_obs: float = Field(default=1e-6, gt=0.0, le=1.0)
+    kalman_z_threshold: float = Field(default=1.5, gt=0.0, le=10.0)
+    eval_window_bars: int = Field(default=250, ge=50, le=5000)
+    eval_refit_interval_bars: int = Field(default=96, ge=1, le=1000)
+
+    @field_validator("garch_min_observations")
+    @classmethod
+    def _garch_min_within_window(cls, value: int, info: ValidationInfo) -> int:
+        window = info.data.get("garch_window_bars")
+        if window is not None and value > window:
+            raise ValueError("garch_min_observations must be <= garch_window_bars")
+        return value
+
+    @field_validator("hmm_min_observations")
+    @classmethod
+    def _hmm_min_within_window(cls, value: int, info: ValidationInfo) -> int:
+        window = info.data.get("hmm_window_bars")
+        if window is not None and value > window:
+            raise ValueError("hmm_min_observations must be <= hmm_window_bars")
+        return value
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -243,6 +281,7 @@ class Settings(BaseModel):
     ea: EaSettings = Field(default_factory=EaSettings)
     market_data: MarketDataSettings = Field(default_factory=MarketDataSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
+    market_state: MarketStateSettings = Field(default_factory=MarketStateSettings)
 
 
 class BaselineSpec(BaseModel):

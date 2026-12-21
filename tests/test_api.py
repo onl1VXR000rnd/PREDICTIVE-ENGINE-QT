@@ -13,7 +13,7 @@ def test_health(client):
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "ok"
-    assert body["phase"] == 1
+    assert body["phase"] == 2
     assert body["schema_version"] == "1.0.0"
     assert body["service"] == "PREDICTIVE ENGINE"
 
@@ -96,6 +96,16 @@ def test_ea_handshake_heartbeat_snapshot_recompute_flow(client, feed):
     assert doc["confidence"] == 0.0
     assert len(doc["reasons"]) >= 1
     assert doc["preset"]["model_id"] == "stub_rule"
+    # Phase 2 (L1): every bar-close signal carries market state fields.
+    assert doc["volatility"]["method"] in ("gjr_garch", "ewma")
+    assert doc["volatility"]["horizon_bars"] == doc["horizon_bars"]
+    assert doc["volatility"]["forecast_sigma_pips"] > 0
+    assert doc["volatility"]["annualized_pct"] > 0
+    assert doc["regime"]["label"] in ("calm", "active", "stress")
+    assert abs(sum(doc["regime"][k] for k in ("calm", "active", "stress")) - 1.0) < 1e-4
+    assert doc["trend"]["kalman_level"] > 0
+    assert isinstance(doc["trend"]["kalman_slope_pips_per_bar"], float)
+    assert isinstance(doc["trend"]["z_score"], float)
 
     same = client.get("/api/v1/signal?symbol=XAUUSD&timeframe=M15")
     assert same.status_code == 200
@@ -272,3 +282,36 @@ def test_webui_index_served(client):
     assert r.headers.get("cache-control") == "no-cache"
     assert client.get("/app.js").status_code == 200
     assert client.get("/styles.css").status_code == 200
+
+
+def test_market_state_and_evaluation_endpoints(client):
+    r = client.get("/api/v1/market-state/latest")
+    assert r.status_code == 404
+    assert r.json()["error"]["code"] == "NO_MARKET_STATE"
+    summary = client.get("/api/v1/evaluation/summary")
+    assert summary.status_code == 200
+    assert summary.json() == {"available": False, "evaluation": None}
+
+    connect_ea(client)
+    computed = client.post("/api/v1/engine/recompute")
+    assert computed.status_code == 200, computed.text
+
+    state_res = client.get("/api/v1/market-state/latest")
+    assert state_res.status_code == 200
+    state = state_res.json()
+    assert state["kind"] == "market_state"
+    assert state["volatility"]["method"] in ("gjr_garch", "ewma")
+    assert state["regime"]["label"] in ("calm", "active", "stress")
+    assert "z_score" in state["trend"]
+    assert len(state["series"]) > 0
+
+    summary_res = client.get("/api/v1/evaluation/summary")
+    assert summary_res.status_code == 200
+    data = summary_res.json()
+    assert data["available"] is True
+    evaluation = data["evaluation"]
+    assert evaluation["kind"] == "evaluation_l1"
+    assert evaluation["available"] is True
+    assert evaluation["garch"]["qlike"] is not None
+    assert evaluation["ewma"]["qlike"] is not None
+    assert evaluation["hmm"]["oos_loglik_per_bar"] is not None

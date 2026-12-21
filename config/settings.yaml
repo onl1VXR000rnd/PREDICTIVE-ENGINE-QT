@@ -67,3 +67,20 @@ logging:
   level: "INFO"
   max_lines: 2000            # baris maksimal buffer log di memori (WebUI Logs)
   retain_days: 14            # rotasi berkas log harian
+
+market_state:                 # Phase 2 (L1): EWMA, GJR-GARCH, HMM 3-state, Kalman trend
+  ewma_lambda: 0.94          # EWMA variance decay (baseline)
+  garch_window_bars: 750     # rolling fit window for GJR-GARCH(1,1)
+  garch_min_observations: 250
+  garch_refit_interval_bars: 48
+  hmm_window_bars: 500       # rolling fit window for 3-state Gaussian HMM
+  hmm_min_observations: 120
+  hmm_refit_interval_bars: 96
+  hmm_n_iter: 60
+  kalman_window_bars: 750    # local linear trend window (log price)
+  kalman_q_level: 0.00001
+  kalman_q_slope: 0.00000001
+  kalman_r_obs: 0.000001
+  kalman_z_threshold: 1.5    # |slope z| >= threshold -> BULLISH/BEARISH
+  eval_window_bars: 250      # out-of-sample evaluation window
+  eval_refit_interval_bars: 96

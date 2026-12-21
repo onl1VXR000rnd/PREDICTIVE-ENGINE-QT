@@ -641,7 +641,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   grid-column: 3;
   grid-row: 1;
   display: grid;
-  grid-template-rows: minmax(0, 1fr) minmax(0, 1.2fr);
+  grid-template-rows: minmax(0, 1.9fr) minmax(0, 1fr);
   gap: var(--sp-3);
   min-height: 0;
 }

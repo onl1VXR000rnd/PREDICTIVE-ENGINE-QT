@@ -1,4 +1,4 @@
-# PREDICTIVE ENGINE - pinned dependencies (Phase 1 - L0 Automated Data)
+# PREDICTIVE ENGINE - pinned dependencies (Phase 2 - L1 Market State)
 # Tested on Python 3.13.3 (Windows x64 / Linux). Install with:  pip install -r requirements.txt
 # MetaTrader5 (Windows only) is optional at runtime: install it on Windows with
 #   pip install MetaTrader5
@@ -15,6 +15,10 @@ numpy==2.5.5
 pandas==3.1.2
 duckdb==2.0.1
 pyarrow==27.0.0
+
+# Phase 2 (L1 market state models)
+arch==9.0.0
+hmmlearn==0.3.3
 
 # Development / test only
 pytest==9.2.0

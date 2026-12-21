@@ -114,6 +114,12 @@
     signal: null,
     signalError: null,
     signalLoading: false,
+    marketState: null,
+    marketStateError: null,
+    marketStateLoading: false,
+    evaluation: null,
+    evaluationError: null,
+    evaluationLoading: false,
     overviewLoaded: false,
     overviewBusy: false,
     recentSignals: [],
@@ -415,6 +421,38 @@
     return res;
   }
 
+  async function loadMarketState() {
+    if (state.marketStateLoading) return;
+    state.marketStateLoading = true;
+    const res = await api('api/v1/market-state/latest');
+    state.marketStateLoading = false;
+    if (res.ok) {
+      state.marketState = res.data;
+      state.marketStateError = null;
+    } else if (res.error && res.error.code === 'NO_MARKET_STATE') {
+      state.marketState = null;
+      state.marketStateError = null;
+    } else {
+      state.marketStateError = res.error;
+    }
+    renderMarket();
+  }
+
+  async function loadEvaluation() {
+    if (state.evaluationLoading) return;
+    state.evaluationLoading = true;
+    if (state.activeTab === 'evaluation') renderEvaluation();
+    const res = await api('api/v1/evaluation/summary');
+    state.evaluationLoading = false;
+    if (res.ok) {
+      state.evaluation = res.data && res.data.available ? res.data.evaluation : null;
+      state.evaluationError = null;
+    } else {
+      state.evaluationError = res.error;
+    }
+    if (state.activeTab === 'evaluation') renderEvaluation();
+  }
+
   async function refreshOverview() {
     state.overviewLoaded = true;
     state.overviewBusy = true;
@@ -422,6 +460,7 @@
     if (!state.signal && !state.recentSignals.length) $('ov-recent').innerHTML = skeleton(5);
     await loadStatus();
     await loadSignal();
+    await loadMarketState();
     await loadRecentSignals();
     state.overviewBusy = false;
     renderOverview();
@@ -537,6 +576,33 @@
     animateFills(el);
   }
 
+  function sparklineSvg(series, key, color) {
+    const points = (series || []).map((p) => (typeof p[key] === 'number' ? p[key] : null));
+    const valid = points.filter((v) => v !== null);
+    if (valid.length < 2) return '';
+    const min = Math.min.apply(null, valid);
+    const max = Math.max.apply(null, valid);
+    const span = (max - min) || 1;
+    const w = 260;
+    const h = 54;
+    const coords = [];
+    points.forEach((v, i) => {
+      if (v === null) return;
+      const x = (i / Math.max(1, points.length - 1)) * w;
+      const y = h - ((v - min) / span) * (h - 6) - 3;
+      coords.push(x.toFixed(1) + ',' + y.toFixed(1));
+    });
+    return '<svg viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="' + escapeHtml(key) + ' sparkline" style="width:100%;height:54px;display:block">' +
+      '<polyline fill="none" stroke="' + color + '" stroke-width="1.5" points="' + coords.join(' ') + '"/></svg>';
+  }
+
+  function regimeProbRow(label, value, cls) {
+    const v = Math.max(0, Math.min(1, Number(value) || 0));
+    return '<div class="prob-row"><span>' + label + '</span>' +
+      '<div class="prob-track"><div class="prob-fill ' + cls + '" data-width="' + (v * 100).toFixed(1) + '"></div></div>' +
+      '<span class="prob-value">' + fmtPct(v) + '</span></div>';
+  }
+
   function renderMarket() {
     const el = $('ov-market');
     if (!el) return;
@@ -555,11 +621,58 @@
         ['Session windows', String(market.windows)],
       ]);
     }
-    html += '<div style="margin-top:var(--sp-3)">' + plannedNote(
-      'Market state arrives in Phase 2',
-      'Volatility forecast (GJR-GARCH), regime probabilities (HMM) and Kalman trend land in Phase 2.'
-    ) + '</div>';
+    const ms = state.marketState;
+    if (state.marketStateError) {
+      html += '<div style="margin-top:var(--sp-3)">' + banner('error', 'Market state request failed: ' + errorText(state.marketStateError), 'overview-retry') + '</div>';
+      el.innerHTML = html;
+      return;
+    }
+    if (!ms) {
+      html += '<div style="margin-top:var(--sp-3)">' + plannedNote(
+        'No L1 market state yet',
+        'Press Recompute or wait for the next bar close. EWMA, GJR-GARCH, HMM 3-state and Kalman trend run on closed bars only.'
+      ) + '</div>';
+      el.innerHTML = html;
+      return;
+    }
+    const vol = ms.volatility || {};
+    const reg = ms.regime || {};
+    const trend = ms.trend || {};
+    const methodLabel = vol.method === 'gjr_garch' ? 'GJR-GARCH(1,1)' : (vol.method === 'ewma' ? 'EWMA (fallback)' : '-');
+    html += '<p class="block-title" style="margin-top:var(--sp-3)">L1 Market State</p>';
+    html += kvRows([
+      ['As of bar close', ms.as_of_bar_close_utc || '-'],
+      ['Volatility model', methodLabel],
+      ['Sigma forecast (' + (vol.horizon_bars || 0) + ' bars)', vol.forecast_sigma_pips !== undefined ? fmtNum(vol.forecast_sigma_pips, 2) + ' pips' : '-'],
+      ['Annualized vol', vol.annualized_pct !== undefined ? fmtNum(vol.annualized_pct, 2) + '%' : '-'],
+      ['Regime', reg.label ? String(reg.label).toUpperCase() : '-'],
+      ['Kalman level', trend.kalman_level !== undefined ? fmtNum(trend.kalman_level, 3) : '-'],
+      ['Kalman slope', trend.kalman_slope_pips_per_bar !== undefined ? fmtNum(trend.kalman_slope_pips_per_bar, 4) + ' pips/bar' : '-'],
+      ['Trend z-score', trend.z_score !== undefined ? fmtNum(trend.z_score, 2) : '-'],
+      ['Trend regime', ms.trend_regime || 'NEUTRAL'],
+    ]);
+    if (reg.label) {
+      html += '<p class="block-title" style="margin-top:var(--sp-3)">Regime probabilities (HMM)</p>' +
+        regimeProbRow('Calm', reg.calm, 'up') +
+        regimeProbRow('Active', reg.active, 'neutral') +
+        regimeProbRow('Stress', reg.stress, 'down');
+    }
+    const series = ms.series || [];
+    if (series.length >= 2) {
+      const sigmaSeries = series.map((p) => Object.assign({}, p, {
+        sigma: (typeof p.garch_sigma_pips === 'number') ? p.garch_sigma_pips : p.ewma_sigma_pips,
+      }));
+      html += '<p class="block-title" style="margin-top:var(--sp-3)">Sigma forecast sparkline (pips, last ' + series.length + ' bars)</p>' +
+        sparklineSvg(sigmaSeries, 'sigma', '#4ade80');
+      const regimeStrip = series.map((p) => {
+        const label = p.regime || '';
+        const color = label === 'stress' ? '#f87171' : (label === 'calm' ? '#4ade80' : '#fbbf24');
+        return '<span title="' + escapeHtml((p.bar_close_utc || '') + ' ' + label + ' sigma=' + (p.garch_sigma_pips || p.ewma_sigma_pips || '-')) + '" style="display:inline-block;width:5px;height:12px;background:' + color + ';margin-right:1px"></span>';
+      }).join('');
+      html += '<div style="margin-top:4px" aria-label="Regime history">' + regimeStrip + '</div>';
+    }
     el.innerHTML = html;
+    animateFills(el);
   }
 
   function historyQualityHtml(st) {
@@ -1265,13 +1378,80 @@
     const tplEl = $('eval-templates');
     const meta = $('eval-templates-meta');
     const gateEl = $('eval-gate');
-    if (gateEl) {
-      gateEl.innerHTML = plannedNote('No evaluation results yet', 'Walk-forward validation, the release gate checklist and calibration diagnostics arrive in Phase 3-4.');
-    }
+    const l1Meta = $('eval-l1-meta');
     const chartsEl = $('eval-charts');
-    if (chartsEl) chartsEl.innerHTML = plannedNote('No calibration charts yet', 'Reliability diagrams, Brier score and log-loss curves arrive after the first trained model in Phase 4.');
     const wfEl = $('eval-walkforward');
-    if (wfEl) wfEl.innerHTML = plannedNote('No walk-forward runs yet', 'Purged walk-forward folds with embargo are produced by the evaluation pipeline in Phase 3.');
+    const ev = state.evaluation;
+    if (gateEl) {
+      if (state.evaluationError) {
+        gateEl.innerHTML = banner('error', 'Evaluation request failed: ' + errorText(state.evaluationError), 'eval-retry');
+      } else if (state.evaluationLoading && !ev) {
+        gateEl.innerHTML = skeleton(4);
+      } else if (!ev) {
+        gateEl.innerHTML = plannedNote('No L1 evaluation yet', 'Press Recompute or wait for the next bar close. Out-of-sample QLIKE/MSE (GJR-GARCH vs EWMA) and HMM likelihood are computed walk-forward.');
+      } else {
+        const g = ev.garch || {};
+        const e = ev.ewma || {};
+        const hmm = ev.hmm || {};
+        const winsQ = ev.garch_beats_ewma_qlike;
+        const winsM = ev.garch_beats_ewma_mse;
+        if (l1Meta) l1Meta.textContent = 'as of ' + (ev.as_of_bar_close_utc || '-');
+        gateEl.innerHTML = kvRows([
+          ['OOS window', String(ev.n_eval || 0) + ' returns, ' + String(ev.n_refits || 0) + ' GJR refits'],
+          ['QLIKE GJR-GARCH', g.qlike !== null && g.qlike !== undefined ? fmtNum(g.qlike, 6) : '-'],
+          ['QLIKE EWMA', e.qlike !== null && e.qlike !== undefined ? fmtNum(e.qlike, 6) : '-'],
+          ['Delta QLIKE (EWMA - GJR)', ev.delta_qlike_ewma_minus_garch !== null && ev.delta_qlike_ewma_minus_garch !== undefined ? fmtNum(ev.delta_qlike_ewma_minus_garch, 6) : '-'],
+          ['GJR beats EWMA (QLIKE)', winsQ === null || winsQ === undefined ? '-' : (winsQ ? 'YES' : 'NO')],
+          ['MSE GJR-GARCH', g.mse !== null && g.mse !== undefined ? fmtNum(g.mse, 8) : '-'],
+          ['MSE EWMA', e.mse !== null && e.mse !== undefined ? fmtNum(e.mse, 8) : '-'],
+          ['GJR beats EWMA (MSE)', winsM === null || winsM === undefined ? '-' : (winsM ? 'YES' : 'NO')],
+          ['HMM OOS loglik/bar', hmm.oos_loglik_per_bar !== null && hmm.oos_loglik_per_bar !== undefined ? fmtNum(hmm.oos_loglik_per_bar, 4) : '-'],
+          ['HMM stable', hmm.available ? (hmm.stable ? 'STABLE' : 'UNSTABLE') : 'not available'],
+        ]);
+      }
+    }
+    if (chartsEl) {
+      if (!ev || !ev.available) {
+        chartsEl.innerHTML = plannedNote('No volatility comparison yet', 'QLIKE/MSE bars appear after the first L1 evaluation on closed bars.');
+      } else {
+        const g = ev.garch || {};
+        const e = ev.ewma || {};
+        const qBest = Math.min(Number(g.qlike), Number(e.qlike));
+        const qWorst = Math.max(Number(g.qlike), Number(e.qlike));
+        const mBest = Math.min(Number(g.mse), Number(e.mse));
+        const mWorst = Math.max(Number(g.mse), Number(e.mse));
+        function cmpRow(label, value, best, worst, cls) {
+          const span = (worst - best) || 1;
+          const ratio = Math.max(0, Math.min(1, ((Number(value) || 0) - best) / span));
+          const pct = 35 + 65 * ratio;
+          return '<div class="prob-row"><span>' + label + '</span>' +
+            '<div class="prob-track"><div class="prob-fill ' + cls + '" data-width="' + pct.toFixed(1) + '"></div></div>' +
+            '<span class="prob-value">' + fmtNum(value, 6) + '</span></div>';
+        }
+        chartsEl.innerHTML =
+          '<p class="block-title">QLIKE (lower is better)</p>' +
+          cmpRow('GJR-GARCH', g.qlike, qBest, qWorst, 'up') +
+          cmpRow('EWMA', e.qlike, qBest, qWorst, 'neutral') +
+          '<p class="block-title" style="margin-top:var(--sp-2)">MSE (lower is better)</p>' +
+          cmpRow('GJR-GARCH', g.mse, mBest, mWorst, 'up') +
+          cmpRow('EWMA', e.mse, mBest, mWorst, 'neutral');
+        animateFills(chartsEl);
+      }
+    }
+    if (wfEl) {
+      if (ev && ev.window) {
+        const w = ev.window;
+        wfEl.innerHTML = kvRows([
+          ['Returns total', String(w.returns_total)],
+          ['Eval start index', String(w.eval_start_index)],
+          ['Eval window bars', String(w.eval_window_bars)],
+          ['Refit interval bars', String(w.refit_interval_bars)],
+          ['Protocol', 'Forecast at t uses bars <= t-1 (no lookahead)'],
+        ]);
+      } else {
+        wfEl.innerHTML = plannedNote('No walk-forward run yet', 'The L1 walk-forward evaluation is computed from closed bars on recompute or bar close.');
+      }
+    }
     if (!tplEl) return;
     if (state.templatesLoading && !state.templates) {
       tplEl.innerHTML = '<div style="padding:var(--sp-3)">' + skeleton(3) + '</div>';
@@ -1492,6 +1672,7 @@
       refreshBroker();
     } else if (name === 'evaluation') {
       loadTemplates();
+      loadEvaluation();
       renderEvaluation();
     } else if (name === 'logs') {
       updateSseChrome();
@@ -1567,7 +1748,11 @@
       selectSignal(doc.id);
     } else if (state.activeTab === 'broker') {
       renderBroker();
+    } else if (state.activeTab === 'evaluation') {
+      await loadEvaluation();
+      renderEvaluation();
     }
+    await loadMarketState();
   }
 
   function showAbout() {
@@ -1634,7 +1819,7 @@
     else if (state.activeTab === 'signals') { await loadTemplates(); await loadSignals(); }
     else if (state.activeTab === 'settings') await loadSettings();
     else if (state.activeTab === 'broker') await refreshBroker();
-    else if (state.activeTab === 'evaluation') { await loadTemplates(); renderEvaluation(); }
+    else if (state.activeTab === 'evaluation') { await loadTemplates(); await loadEvaluation(); renderEvaluation(); }
     else if (state.activeTab === 'logs') { state.logInitial.loaded = false; await loadInitialLogs(); renderLogs(); }
   }
 
@@ -1694,6 +1879,7 @@
         break;
       case 'eval-retry':
         await loadTemplates();
+        await loadEvaluation();
         renderEvaluation();
         break;
       case 'logs-retry':

@@ -407,6 +407,25 @@ def create_app(
             raise ApiError(404, "NOT_FOUND", f"Signal '{signal_id}' was not found.")
         return doc
 
+    # ------------------------------------------------------------ market state
+    @app.get("/api/v1/market-state/latest", tags=["market_state"])
+    def get_market_state_latest() -> dict[str, Any]:
+        doc = engine.latest_market_state()
+        if doc is None:
+            raise ApiError(
+                404,
+                "NO_MARKET_STATE",
+                "No L1 market state has been computed yet. Run a recompute or wait for the next bar close.",
+            )
+        return doc
+
+    @app.get("/api/v1/evaluation/summary", tags=["market_state"])
+    def get_evaluation_summary() -> dict[str, Any]:
+        doc = engine.latest_evaluation()
+        if doc is None:
+            return {"available": False, "evaluation": None}
+        return {"available": True, "evaluation": doc}
+
     # ------------------------------------------------------------------- engine
     @app.post("/api/v1/engine/recompute", tags=["engine"])
     def engine_recompute() -> dict[str, Any]:

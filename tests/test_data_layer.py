@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from conftest import ANCHOR_UTC, connect_ea
 from core.bar_store import BarStore
+from core.config import MarketStateSettings
 from core.data_feed import Bar, FixtureFeed
+from core.market_state import (
+    EwmaVol,
+    GjrGarch,
+    KalmanTrend,
+    MarketStateAnalyzer,
+    RegimeHmm,
+    evaluate_l1,
+)
 from core.mt5_feed import MAX_BARS_PER_REQUEST, MT5Feed
 from core.server import create_app
 
@@ -363,3 +374,173 @@ def test_mt5_feed_drives_engine_end_to_end(tmp_path, store):
     assert q["feed"] == "mt5" and q["connected"] is True
     assert q["history_quality"]["bars"] == 12
     assert app.state.bar_store.parquet_path("XAUUSD", "M15").is_file()
+
+
+# ------------------------------------------------------------------ Phase 2 (L1)
+def _small_market_settings(**overrides) -> MarketStateSettings:
+    params = {
+        "ewma_lambda": 0.94,
+        "garch_window_bars": 120,
+        "garch_min_observations": 80,
+        "garch_refit_interval_bars": 30,
+        "hmm_window_bars": 120,
+        "hmm_min_observations": 80,
+        "hmm_refit_interval_bars": 30,
+        "hmm_n_iter": 30,
+        "kalman_window_bars": 120,
+        "kalman_q_level": 1e-4,
+        "kalman_q_slope": 1e-7,
+        "kalman_r_obs": 1e-4,
+        "kalman_z_threshold": 1.5,
+        "eval_window_bars": 60,
+        "eval_refit_interval_bars": 30,
+    }
+    params.update(overrides)
+    return MarketStateSettings(**params)
+
+
+def test_ewma_forecast_is_causal():
+    returns = np.array([0.4, -0.3, 0.2, 0.5, -0.6, 0.1, 0.8, -0.2, 0.3, -0.4, 0.2, 0.9])
+    baseline = EwmaVol(0.94).forecasts(returns)
+    changed = returns.copy()
+    changed[6:] *= 10.0
+    moved = EwmaVol(0.94).forecasts(changed)
+    np.testing.assert_allclose(baseline[:7], moved[:7])
+    assert not np.allclose(baseline[7:], moved[7:])
+
+
+def test_gjr_garch_recovers_sigma_on_synthetic_data():
+    rng = np.random.default_rng(42)
+    omega, alpha, beta = 0.05, 0.08, 0.89
+    n = 1500
+    returns = np.zeros(n)
+    true_sigma = np.zeros(n)
+    sigma2 = omega / (1.0 - alpha - beta)
+    for t in range(n):
+        true_sigma[t] = math.sqrt(sigma2)
+        returns[t] = float(rng.normal(0.0, true_sigma[t]))
+        sigma2 = omega + alpha * returns[t] ** 2 + beta * sigma2
+    fit = GjrGarch().fit(returns)
+    assert len(fit.conditional_variance) == n
+    fitted_sigma = np.sqrt(np.maximum(fit.conditional_variance, 1e-12))
+    ratio = float(np.mean(fitted_sigma)) / float(np.mean(true_sigma))
+    assert 0.8 < ratio < 1.25
+    next_sigma = math.sqrt(fit.next_variance())
+    assert 0.5 * math.sqrt(sigma2) < next_sigma < 2.0 * math.sqrt(sigma2)
+    assert fit.horizon_variance(4) >= fit.horizon_variance(1)
+    assert fit.horizon_variance(1) >= fit.next_variance() - 1e-9
+
+
+def test_kalman_linear_trend_is_deterministic():
+    pip_size = 0.1
+    prices = 2650.0 + 10.0 * np.arange(300)  # 10 price units/bar = 100 pips/bar
+    kalman = KalmanTrend(q_level=1e-5, q_slope=1e-8, r_obs=1e-6, z_threshold=1.5)
+    up = kalman.run(prices, pip_size)
+    down = kalman.run(prices[::-1], pip_size)
+    assert up["regime"] == "BULLISH"
+    assert down["regime"] == "BEARISH"
+    assert abs(up["slope_pips_per_bar"] - 100.0) < 10.0
+    assert up["z_score"] > 1.5
+    assert abs(up["level"] - float(prices[-1])) / float(prices[-1]) < 0.01
+    # Causal filter: future prices do not change past z-scores.
+    mutated = prices.copy()
+    mutated[200:] *= 2.0
+    moved = kalman.run(mutated, pip_size)
+    np.testing.assert_allclose(up["z_series"][:200], moved["z_series"][:200])
+    assert not np.allclose(up["z_series"][200:], moved["z_series"][200:])
+
+
+def test_hmm_recovers_three_regimes_on_synthetic_data():
+    rng = np.random.default_rng(7)
+    regime_returns = np.concatenate(
+        [
+            rng.normal(0.0, 0.05, 200),
+            rng.normal(0.0, 0.20, 200),
+            rng.normal(0.0, 0.80, 200),
+        ]
+    )
+    fit = RegimeHmm().fit(regime_returns, n_iter=80)
+    means = fit["state_means_abs_return"]
+    assert means[0] < means[1] < means[2]
+    assert all(float(v) > 0.05 for v in fit["occupancy"])
+    probs = fit["latest_probabilities"]
+    assert abs(float(np.sum(probs)) - 1.0) < 1e-6
+    states = fit["mapped_states"]
+    assert float(np.mean(states[400:] == 2)) > 0.7
+
+
+def test_market_state_analyzer_outputs_and_evaluation_metrics():
+    feed = FixtureFeed(anchor_utc=ANCHOR_UTC)
+    bars = feed.get_bars("XAUUSD", "M15", limit=500)
+    cfg = _small_market_settings()
+    analyzer = MarketStateAnalyzer(cfg)
+    doc = analyzer.analyze(
+        bars,
+        symbol="XAUUSD",
+        timeframe="M15",
+        pip_size=0.1,
+        horizon_bars=4,
+        generated_utc=ANCHOR_UTC,
+    )
+    assert doc["as_of_bar_close_utc"] == "2026-12-16T14:15:00Z"
+    assert doc["volatility"]["method"] == "gjr_garch"
+    assert doc["volatility"]["horizon_bars"] == 4
+    assert doc["volatility"]["forecast_sigma_pips"] > 0
+    assert doc["regime"]["label"] in ("calm", "active", "stress")
+    assert 0.0 <= doc["regime"][doc["regime"]["label"]] <= 1.0
+    assert doc["trend"]["kalman_level"] > 0
+    assert len(doc["series"]) == 60
+    # No-lookahead: a prefix bar analysis only sees bars up to its own close.
+    prefix = analyzer.analyze(
+        bars[:300],
+        symbol="XAUUSD",
+        timeframe="M15",
+        pip_size=0.1,
+        horizon_bars=4,
+        generated_utc=ANCHOR_UTC,
+    )
+    assert prefix["as_of_bar_close_utc"] < doc["as_of_bar_close_utc"]
+    assert prefix["bars_used"] == 300
+
+    evaluation = analyzer.evaluate(bars, symbol="XAUUSD", timeframe="M15", generated_utc=ANCHOR_UTC)
+    assert evaluation["kind"] == "evaluation_l1"
+    assert evaluation["available"] is True
+    assert evaluation["n_eval"] >= 10
+    assert evaluation["garch"]["qlike"] is not None and evaluation["ewma"]["qlike"] is not None
+    assert evaluation["garch"]["mse"] is not None and evaluation["ewma"]["mse"] is not None
+    expected_delta = evaluation["ewma"]["qlike"] - evaluation["garch"]["qlike"]
+    assert abs(evaluation["delta_qlike_ewma_minus_garch"] - expected_delta) < 1e-6
+    assert evaluation["garch_beats_ewma_qlike"] == (
+        evaluation["garch"]["qlike"] <= evaluation["ewma"]["qlike"]
+    )
+    assert evaluation["hmm"]["available"] is True
+    assert evaluation["hmm"]["oos_loglik_per_bar"] is not None
+
+
+def test_signal_persists_market_state_to_duckdb_and_json(client, app):
+    connect_ea(client)
+    r = client.post("/api/v1/engine/recompute")
+    assert r.status_code == 200, r.text
+    doc = r.json()
+    assert doc["volatility"]["method"] == "gjr_garch"
+    latest = client.get("/api/v1/market-state/latest")
+    assert latest.status_code == 200
+    state = latest.json()
+    assert state["as_of_bar_close_utc"] == doc["as_of_bar_close_utc"]
+    assert state["volatility"] == doc["volatility"]
+    assert state["regime"] == doc["regime"]
+    assert state["trend"] == doc["trend"]
+    store = app.state.engine.market_state_store
+    assert store.latest_path.is_file()
+    archived = list(store.archive_root.rglob("*.json"))
+    assert len(archived) >= 1
+    import duckdb
+
+    con = duckdb.connect(str(store.db_path), read_only=True)
+    try:
+        count = con.execute("SELECT COUNT(*) FROM market_state").fetchone()[0]
+        eval_count = con.execute("SELECT COUNT(*) FROM model_evaluations").fetchone()[0]
+    finally:
+        con.close()
+    assert count >= 1
+    assert eval_count >= 1
