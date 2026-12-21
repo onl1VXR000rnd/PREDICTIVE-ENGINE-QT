@@ -28,7 +28,7 @@ LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
 # Baseline yang sudah punya implementasi nyata di fase ini.
 # Template dengan baseline lain ditandai tidak valid (jujur), bukan dijalankan sebagai stub.
-SUPPORTED_BASELINES: frozenset[str] = frozenset({"vol_regime_only", "trend_follow"})
+SUPPORTED_BASELINES: frozenset[str] = frozenset({"vol_regime_only", "trend_follow", "mean_reversion", "breakout"})
 
 SETTINGS_HEADER = (
     "# =============================================================================\n"
@@ -151,6 +151,12 @@ class RiskSettings(BaseModel):
     vol_min_ratio: float = Field(default=0.5, ge=0.1, le=5.0)
     vol_max_ratio: float = Field(default=3.0, ge=0.1, le=10.0)
     commission_per_lot_override: float | None = Field(default=None, ge=0.0, le=1000.0)
+    lot_min: float = Field(default=0.01, gt=0.0, le=100.0)
+    lot_step: float = Field(default=0.01, gt=0.0, le=10.0)
+    mc_paths: int = Field(default=5000, ge=2000, le=10000)
+    mc_seed: int = Field(default=42, ge=0, le=2147483647)
+    mc_student_t_df: float = Field(default=5.0, gt=2.0, le=30.0)
+    max_dd_breach_prob: float = Field(default=0.20, ge=0.0, le=1.0)
 
     @field_validator("vol_max_ratio")
     @classmethod

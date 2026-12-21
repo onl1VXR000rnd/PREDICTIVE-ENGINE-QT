@@ -58,9 +58,15 @@
   const GATE_CLASS = { LONG: 'long', SHORT: 'short', WAIT: 'neutral' };
   const DIR_CLASS = { UP: 'up', DOWN: 'down', UNCERTAIN: 'neutral' };
   const TREND_CLASS = { BULLISH: 'up', BEARISH: 'down', NEUTRAL: 'neutral' };
+  const OUTCOME_CLASS = { hit: 'ok', miss: 'error', timeout: 'warn', pending: 'info', none: 'neutral' };
 
   function badge(text, cls) {
     return '<span class="badge ' + escapeHtml(cls || 'neutral') + '">' + escapeHtml(text) + '</span>';
+  }
+
+  function outcomeBadge(outcome) {
+    const value = outcome || 'none';
+    return badge(value.toUpperCase(), OUTCOME_CLASS[value] || 'neutral');
   }
 
   function kvRows(rows) {
@@ -509,6 +515,7 @@
     renderChartNote();
     renderMarket();
     renderQuality();
+    renderRisk();
     renderRecent();
     renderOverviewEvents();
     const active = (state.status && state.status.active) || {};
@@ -785,6 +792,35 @@
     ).join('') + '</div>';
   }
 
+  function renderRisk() {
+    const el = $('ov-risk');
+    if (!el) return;
+    if (state.signalError) {
+      el.innerHTML = banner('error', 'Signal request failed: ' + errorText(state.signalError), 'overview-retry');
+      return;
+    }
+    if (!state.overviewLoaded && !state.signal) {
+      el.innerHTML = skeleton(3);
+      return;
+    }
+    const sig = state.signal;
+    const risk = sig && sig.risk ? sig.risk : null;
+    if (!risk) {
+      el.innerHTML = '<div class="planned-note">No risk estimate yet. The L5 risk layer runs when status is OK and the EA snapshot supplies equity and pip value.</div>';
+      return;
+    }
+    let html = kvRows([
+      ['Suggested lot', fmtNum(risk.suggested_lot, 2) + ' lot'],
+      ['Risk per trade', fmtNum(risk.risk_pct, 2) + '% equity'],
+      ['Stop distance', fmtNum(risk.stop_distance_pips, 1) + ' pips'],
+      ['Take profit', fmtNum(risk.take_profit_pips, 1) + ' pips'],
+      ['P(drawdown breach)', fmtPct(risk.p_drawdown_breach, 1)],
+      ['Expected shortfall 95%', fmtNum(risk.expected_shortfall_pips, 1) + ' pips'],
+    ]);
+    html += '<p class="risk-note">Advisory only: a sizing estimate from Monte Carlo paths, not an execution instruction. The EA never places orders automatically.</p>';
+    el.innerHTML = html;
+  }
+
   function renderRecent() {
     const el = $('ov-recent');
     const meta = $('ov-recent-meta');
@@ -805,7 +841,7 @@
     }
     let html = '<table class="data-table"><thead><tr>' +
       '<th>TIME (UTC)</th><th>ACTION</th><th>GATE</th><th>DIR</th><th class="num">P_UP</th><th class="num">P_DN</th>' +
-      '<th>STATUS</th><th>TEMPLATE</th></tr></thead><tbody>';
+      '<th>STATUS</th><th>OUT</th><th>TEMPLATE</th></tr></thead><tbody>';
     items.forEach((s) => {
       html += '<tr data-signal-id="' + escapeHtml(s.id) + '" tabindex="0">' +
         '<td>' + escapeHtml(shortTime(s.as_of_bar_close_utc)) + '</td>' +
@@ -815,6 +851,7 @@
         '<td class="num">' + fmtNum(s.probability && s.probability.up, 2) + '</td>' +
         '<td class="num">' + fmtNum(s.probability && s.probability.down, 2) + '</td>' +
         '<td>' + escapeHtml(s.status) + '</td>' +
+        '<td>' + outcomeBadge(s.outcome) + '</td>' +
         '<td>' + escapeHtml(s.template_id || '-') + '</td>' +
         '</tr>';
     });
@@ -928,7 +965,7 @@
     let html = '<table class="data-table"><thead><tr>' +
       '<th>TIME (UTC)</th><th>ACTION</th><th>GATE</th><th>DIR</th><th>TREND</th>' +
       '<th class="num">P_UP</th><th class="num">P_DN</th><th class="num">CONF</th>' +
-      '<th>STATUS</th><th>TEMPLATE</th></tr></thead><tbody>';
+      '<th>STATUS</th><th>OUT</th><th>TEMPLATE</th></tr></thead><tbody>';
     sg.items.forEach((s) => {
       const sel = s.id === state.selectedSignalId ? ' selected' : '';
       html += '<tr data-signal-id="' + escapeHtml(s.id) + '" tabindex="0" class="' + sel.trim() + '">' +
@@ -941,6 +978,7 @@
         '<td class="num">' + fmtNum(s.probability && s.probability.down, 2) + '</td>' +
         '<td class="num">' + fmtPct(s.confidence, 0) + '</td>' +
         '<td>' + escapeHtml(s.status) + '</td>' +
+        '<td>' + outcomeBadge(s.outcome) + '</td>' +
         '<td>' + escapeHtml(s.template_id || '-') + '</td>' +
         '</tr>';
     });
@@ -1059,6 +1097,8 @@
       ['expires UTC', sig.expires_at_utc],
       ['ev_net', sig.ev_net ? JSON.stringify(sig.ev_net) : 'null'],
       ['p_tp_before_sl', sig.p_tp_before_sl === null || sig.p_tp_before_sl === undefined ? 'null' : String(sig.p_tp_before_sl)],
+      ['risk', sig.risk ? JSON.stringify(sig.risk) : 'null'],
+      ['outcome', (sig.outcome || 'none') + (sig.outcome_detail ? ' (' + JSON.stringify(sig.outcome_detail) + ')' : '')],
       ['spread pips', fmtNum(dq.spread_pips, 2) + (dq.spread_ok ? ' (ok)' : ' (above limit)')],
       ['bars', (dq.bars_available !== undefined ? dq.bars_available : '?') + ' / ' + (dq.bars_required !== undefined ? dq.bars_required : '?')],
       ['EA online', dq.ea_online ? 'true' : 'false'],
@@ -1549,7 +1589,7 @@
         runHtml = banner('error', 'Evaluation failed: ' + escapeHtml(run.error || 'unknown error'), 'eval-retry');
       }
       if (wfMeta) {
-        wfMeta.textContent = wf && wf.generated_utc ? ('as of ' + wf.generated_utc) : 'Phase 4';
+        wfMeta.textContent = wf && wf.generated_utc ? ('as of ' + wf.generated_utc) : 'Phase 5';
       }
       if (!wf || !wf.available) {
         wfEl.innerHTML = runHtml + plannedNote(

@@ -1,0 +1,57 @@
+{
+  "id": "mean_reversion",
+  "version": "1.0.0",
+  "name": "Mean Reversion (RSI + Bollinger)",
+  "description": "Baseline counter-trend: RSI ekstrem dan penutupan di luar Bollinger hanya saat volatilitas tenang (ATR14/ATR50 <= 1.0). Sinyal arah baru dilepas setelah template lolos walk-forward release gate.",
+  "default_symbol": "XAUUSD",
+  "default_timeframe": "M15",
+  "horizon_bars": 4,
+  "baseline": {
+    "type": "mean_reversion",
+    "params": {
+      "rsi_period": 14,
+      "rsi_oversold": 30,
+      "rsi_overbought": 70,
+      "bb_period": 20,
+      "bb_k": 2.0,
+      "calm_atr_max_ratio": 1.0
+    }
+  },
+  "labeling": {
+    "k_tp": 1.2,
+    "k_sl": 1.0,
+    "barrier_atr": 14,
+    "cost_model": "spread_plus_commission"
+  },
+  "ml": {
+    "enabled": true,
+    "model": "lightgbm",
+    "calibration": "isotonic",
+    "min_train_bars": 500
+  },
+  "decision": {
+    "theta_dir": 0.57,
+    "theta_margin": 0.05,
+    "theta_ev_pips": 0.0,
+    "cooldown_bars": 4
+  },
+  "risk": {
+    "risk_pct": 0.4,
+    "max_daily_dd_pct": 2.0,
+    "max_positions": 1,
+    "spread_max_pips": 4.0,
+    "vol_min_ratio": 0.4,
+    "vol_max_ratio": 1.5,
+    "lot_min": 0.01,
+    "lot_step": 0.01,
+    "mc_paths": 5000,
+    "mc_seed": 42,
+    "mc_student_t_df": 5.0,
+    "max_dd_breach_prob": 0.2
+  },
+  "features": {
+    "include_ea_indicators": ["rsi_14", "atr_14"],
+    "include_regime": true
+  },
+  "status": "candidate"
+}

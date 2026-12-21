@@ -42,6 +42,12 @@ risk:
   vol_min_ratio: 0.5         # ATR ratio < min -> volatilitas terlalu rendah
   vol_max_ratio: 3.0         # ATR ratio > max -> volatilitas ekstrem
   commission_per_lot_override: null   # null = pakai broker_profile (Fase 1)
+  lot_min: 0.01               # lot minimum yang diizinkan risk gate
+  lot_step: 0.01              # pembulatan ke bawah saran lot
+  mc_paths: 5000              # jumlah lintasan Monte Carlo (2000..10000)
+  mc_seed: 42                 # seed deterministik simulasi
+  mc_student_t_df: 5.0        # derajat kebebasan distribusi Student-t
+  max_dd_breach_prob: 0.20    # P(DD breach) maksimum agar risk gate mengizinkan
 
 ea:
   heartbeat_seconds: 5       # interval heartbeat EA (referensi untuk EA)

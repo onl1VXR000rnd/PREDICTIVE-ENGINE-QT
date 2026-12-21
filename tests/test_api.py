@@ -13,7 +13,7 @@ def test_health(client):
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "ok"
-    assert body["phase"] == 4
+    assert body["phase"] == 5
     assert body["schema_version"] == "1.0.0"
     assert body["service"] == "PREDICTIVE ENGINE"
 
@@ -356,8 +356,8 @@ def test_evaluation_run_api_end_to_end(client, app):
     assert wf["available"] is True
     assert wf["active_template_id"] == "vol_regime_only"
     assert wf["verdict"] == "INSUFFICIENT_DATA"
-    assert set(wf["artifacts"].keys()) == {"trend_follow", "vol_regime_only"}
-    assert {row["template_id"] for row in wf["comparison"]} == {"trend_follow", "vol_regime_only"}
+    assert set(wf["artifacts"].keys()) == {"trend_follow", "vol_regime_only", "mean_reversion", "breakout", "conservative"}
+    assert {row["template_id"] for row in wf["comparison"]} == {"trend_follow", "vol_regime_only", "mean_reversion", "breakout", "conservative"}
 
     root = app.state.storage.root / "evaluation"
     assert (root / "latest.json").is_file()

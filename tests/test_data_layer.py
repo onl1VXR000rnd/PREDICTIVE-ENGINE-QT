@@ -848,14 +848,14 @@ def test_evaluation_service_writes_artifacts(store, feed, tmp_path):
 
     latest = service.latest()
     assert latest["available"] is True
-    assert set(latest["templates"].keys()) == {"trend_follow", "vol_regime_only"}
+    assert set(latest["templates"].keys()) == {"trend_follow", "vol_regime_only", "mean_reversion", "breakout", "conservative"}
     assert latest["active_template_id"] == "vol_regime_only"
     assert latest["templates"]["vol_regime_only"]["verdict"] == "INSUFFICIENT_DATA"
     assert latest["templates"]["vol_regime_only"]["overall"]["n_trades"] == 0
-    assert len(latest["comparison"]) == 2
+    assert len(latest["comparison"]) == 5
 
     root = tmp_path / "evaluation"
-    for tid in ("trend_follow", "vol_regime_only"):
+    for tid in ("trend_follow", "vol_regime_only", "mean_reversion", "breakout", "conservative"):
         assert (root / f"{tid}_latest.json").is_file()
         assert (root / f"{tid}_fold_metrics.csv").is_file()
         assert (root / f"{tid}_trades.csv").is_file()

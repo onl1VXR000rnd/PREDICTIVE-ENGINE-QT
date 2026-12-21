@@ -53,6 +53,35 @@ def test_buy_without_risk_layer_allow_gives_wait_gate():
     assert d.gate == "WAIT"
 
 
+def test_ev_and_probability_thresholds_exhaustive():
+    for direction in ("UP", "DOWN", "UNCERTAIN"):
+        for prob_name, prob in (("UP", PROB_UP), ("DOWN", PROB_DOWN), ("FLAT", PROB_FLAT)):
+            for ev in (None, -1.0, 0.0, 0.5, 3.0):
+                for allow in (True, False):
+                    for status in ("OK", "WAIT_THROTTLE", "MARKET_CLOSED", "INSUFFICIENT_DATA"):
+                        d = _derive(
+                            status=status,
+                            direction=direction,
+                            probability=prob,
+                            ev_net_pips=ev,
+                            risk_layer_allow=allow,
+                        )
+                        if status != "OK":
+                            assert d.action == "HOLD" and d.gate == "WAIT" and d.action_label == status
+                            continue
+                        ev_ok = ev is not None and ev > 0.0
+                        up_ok = direction == "UP" and prob["up"] >= 0.55 and ev_ok
+                        down_ok = direction == "DOWN" and prob["down"] >= 0.55 and ev_ok
+                        if up_ok:
+                            assert d.action == "BUY" and d.action_label == "BUY"
+                            assert d.gate == ("LONG" if allow else "WAIT")
+                        elif down_ok:
+                            assert d.action == "SELL" and d.action_label == "SELL"
+                            assert d.gate == ("SHORT" if allow else "WAIT")
+                        else:
+                            assert d.action == "HOLD" and d.action_label == "HOLD" and d.gate == "WAIT"
+
+
 def test_sell_when_down_probability_and_ev_clear_thresholds():
     d = _derive(direction="DOWN", trend_regime="BEARISH", probability=PROB_DOWN)
     assert d.action == "SELL"

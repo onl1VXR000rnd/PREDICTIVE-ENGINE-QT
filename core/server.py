@@ -380,7 +380,9 @@ def create_app(
                 continue
             matched.append(doc)
         items = []
+        outcome_cache: dict[str, Any] = {}
         for doc in matched[offset : offset + limit]:
+            outcome = engine.signal_outcome(doc, now=clock(), cache=outcome_cache)
             items.append(
                 {
                     "id": doc.get("id"),
@@ -398,6 +400,8 @@ def create_app(
                     "trend_regime": doc.get("trend_regime"),
                     "probability": doc.get("probability"),
                     "confidence": doc.get("confidence"),
+                    "outcome": outcome.get("outcome"),
+                    "outcome_detail": outcome.get("outcome_detail"),
                 }
             )
         return {"total": len(matched), "limit": limit, "offset": offset, "items": items}
@@ -407,7 +411,8 @@ def create_app(
         doc = storage.find_signal(signal_id)
         if doc is None:
             raise ApiError(404, "NOT_FOUND", f"Signal '{signal_id}' was not found.")
-        return doc
+        outcome = engine.signal_outcome(doc, now=clock())
+        return {**doc, "outcome": outcome.get("outcome"), "outcome_detail": outcome.get("outcome_detail")}
 
     # ------------------------------------------------------------ market state
     @app.get("/api/v1/market-state/latest", tags=["market_state"])

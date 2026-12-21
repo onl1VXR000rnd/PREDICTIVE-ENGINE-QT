@@ -43,7 +43,7 @@ from core.config import (
     atomic_write_text,
 )
 from core.contracts import format_utc, tf_minutes
-from core.features import FEATURES_VERSION, FEATURE_NAMES, build_price_features, ema_values
+from core.features import FEATURES_VERSION, FEATURE_NAMES, build_price_features, ema_values, _rsi_series
 from core.labeling import (
     CostModel,
     LabelConfig,
@@ -71,7 +71,7 @@ from core.models import (
 )
 
 EVALUATION_SCHEMA_VERSION = "1.1.0"
-SUPPORTED_BASELINES = ("trend_follow", "vol_regime_only")
+SUPPORTED_BASELINES = ("trend_follow", "vol_regime_only", "mean_reversion", "breakout")
 _CLASS_OF_LABEL = {1: 0, -1: 1, 0: 2}
 _EPS = 1e-12
 
@@ -115,6 +115,10 @@ def baseline_directions(
     n = len(bars)
     if n == 0:
         return []
+    if template.baseline.type == "mean_reversion":
+        return _mean_reversion_directions(template, bars)
+    if template.baseline.type == "breakout":
+        return _breakout_directions(template, bars)
     if template.baseline.type != "trend_follow":
         return ["NONE"] * n
     params = dict(template.baseline.params)
@@ -158,6 +162,81 @@ def baseline_directions(
         if ema_fast[i] > ema_slow[i] and close > ema_trend[i] and (not use_kalman or z > 0.0):
             out[i] = "UP"
         elif ema_fast[i] < ema_slow[i] and close < ema_trend[i] and (not use_kalman or z < 0.0):
+            out[i] = "DOWN"
+    return out
+
+
+def _mean_reversion_directions(template: StrategyTemplate, bars: Sequence[Any]) -> list[str]:
+    """RSI ekstrem + penutupan di luar Bollinger, hanya saat volatilitas tenang (ATR14/ATR50)."""
+
+    params = dict(template.baseline.params)
+    rsi_period = int(params.get("rsi_period", 14))
+    oversold = float(params.get("rsi_oversold", 30.0))
+    overbought = float(params.get("rsi_overbought", 70.0))
+    bb_period = int(params.get("bb_period", 20))
+    bb_k = float(params.get("bb_k", 2.0))
+    calm_max = float(params.get("calm_atr_max_ratio", 1.0))
+
+    n = len(bars)
+    closes = [float(b.close) for b in bars]
+    highs = [float(b.high) for b in bars]
+    lows = [float(b.low) for b in bars]
+    rsi = _rsi_series(closes, rsi_period)
+    atr14 = atr_series(highs, lows, closes, 14)
+    atr50 = atr_series(highs, lows, closes, 50)
+
+    out: list[str] = ["NONE"] * n
+    for i in range(bb_period, n):
+        if rsi[i] is None or atr14[i] is None or atr50[i] is None:
+            continue
+        if float(atr14[i]) <= _EPS or float(atr50[i]) <= _EPS:
+            continue
+        if float(atr14[i]) / float(atr50[i]) > calm_max:
+            continue
+        window = closes[i - bb_period + 1 : i + 1]
+        mean = _mean(window)
+        std = _std(window)
+        if std <= _EPS:
+            continue
+        upper = mean + bb_k * std
+        lower = mean - bb_k * std
+        r = float(rsi[i])
+        close = closes[i]
+        if r <= oversold and close <= lower:
+            out[i] = "UP"
+        elif r >= overbought and close >= upper:
+            out[i] = "DOWN"
+    return out
+
+
+def _breakout_directions(template: StrategyTemplate, bars: Sequence[Any]) -> list[str]:
+    """Tembus channel Donchian periode N dengan ekspansi volatilitas ATR14/ATR50."""
+
+    params = dict(template.baseline.params)
+    period = int(params.get("channel_period", 20))
+    expansion_min = float(params.get("atr_expansion_min", 1.0))
+
+    n = len(bars)
+    closes = [float(b.close) for b in bars]
+    highs = [float(b.high) for b in bars]
+    lows = [float(b.low) for b in bars]
+    atr14 = atr_series(highs, lows, closes, 14)
+    atr50 = atr_series(highs, lows, closes, 50)
+
+    out: list[str] = ["NONE"] * n
+    for i in range(period, n):
+        if atr14[i] is None or atr50[i] is None:
+            continue
+        if float(atr14[i]) <= _EPS or float(atr50[i]) <= _EPS:
+            continue
+        if float(atr14[i]) / float(atr50[i]) < expansion_min:
+            continue
+        prior_high = max(highs[i - period : i])
+        prior_low = min(lows[i - period : i])
+        close = closes[i]
+        if close > prior_high:
+            out[i] = "UP"
+        elif close < prior_low:
             out[i] = "DOWN"
     return out
 

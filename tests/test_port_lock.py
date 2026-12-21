@@ -36,7 +36,7 @@ def test_api_rejects_port_change_and_locks_general_port(client):
     r = client.put("/api/v1/settings", json=payload)
     assert r.status_code == 422
     assert "general.port" in r.json()["error"]["fields"]
-    assert client.get("/api/v1/health").json()["phase"] == 4
+    assert client.get("/api/v1/health").json()["phase"] == 5
 
 
 def test_launcher_has_no_port_flag_and_supports_feed_choices():
@@ -92,4 +92,4 @@ def test_ea_and_webui_default_to_8089():
     app_js = (REPO_ROOT / "webui" / "app.js").read_text(encoding="utf-8")
     assert "127.0.0.1:8000" not in app_js
     index_html = (REPO_ROOT / "webui" / "index.html").read_text(encoding="utf-8")
-    assert "Phase 4" in index_html
+    assert "Phase 5" in index_html

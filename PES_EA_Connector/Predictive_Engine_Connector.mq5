@@ -63,6 +63,13 @@ string   g_sigExpires         = "";
 double   g_sigPUp             = 0.0;
 double   g_sigPDn             = 0.0;
 double   g_sigConf            = 0.0;
+bool     g_sigHasRisk         = false;
+double   g_sigLot             = 0.0;
+double   g_sigRiskPct         = 0.0;
+double   g_sigSlPips          = 0.0;
+double   g_sigTpPips          = 0.0;
+double   g_sigPDD             = 0.0;
+double   g_sigES              = 0.0;
 datetime g_lastSignalUtc      = 0;
 
 //+------------------------------------------------------------------+
@@ -371,6 +378,21 @@ void PePollSignal()
       g_sigPUp = PeJsonGetNumber(probObj, "up", 0.0, 0);
       g_sigPDn = PeJsonGetNumber(probObj, "down", 0.0, 0);
       g_sigConf = PeJsonGetNumber(resp, "confidence", 0.0, 0);
+      string riskObj = PeJsonGetObject(resp, "risk");
+      if(StringLen(riskObj) > 0)
+      {
+         g_sigHasRisk = true;
+         g_sigLot = PeJsonGetNumber(riskObj, "suggested_lot", 0.0, 0);
+         g_sigRiskPct = PeJsonGetNumber(riskObj, "risk_pct", 0.0, 0);
+         g_sigSlPips = PeJsonGetNumber(riskObj, "stop_distance_pips", 0.0, 0);
+         g_sigTpPips = PeJsonGetNumber(riskObj, "take_profit_pips", 0.0, 0);
+         g_sigPDD = PeJsonGetNumber(riskObj, "p_drawdown_breach", 0.0, 0);
+         g_sigES = PeJsonGetNumber(riskObj, "expected_shortfall_pips", 0.0, 0);
+      }
+      else
+      {
+         g_sigHasRisk = false;
+      }
       g_lastSignalUtc = TimeGMT();
 
       if(StringLen(key) > 0 && key != g_sigKey)
@@ -402,6 +424,7 @@ void PePollSignal()
       g_sigReasons = "Waiting for the next bar close or Recompute in the WebUI.";
       g_sigStatusReasons = "";
       g_sigExpires = "";
+      g_sigHasRisk = false;
       g_lastError = "";
       return;
    }
@@ -470,6 +493,17 @@ void PeUpdateHud()
    colors[n] = clrSilver; n++;
    ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
    lines[n] = "EXPIRES : " + expiresInfo; colors[n] = clrSilver; n++;
+   if(g_sigHasRisk)
+   {
+      ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+      lines[n] = "RISK    : LOT " + DoubleToString(g_sigLot, 2) + " (" + DoubleToString(g_sigRiskPct, 2) + "%)  SL " +
+                 DoubleToString(g_sigSlPips, 1) + "p  TP " + DoubleToString(g_sigTpPips, 1) + "p";
+      colors[n] = clrSilver; n++;
+      ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+      lines[n] = "      : P(DD) " + DoubleToString(g_sigPDD * 100.0, 1) + "%  ES95 " +
+                 DoubleToString(g_sigES, 1) + "p  (advisory)";
+      colors[n] = clrSilver; n++;
+   }
    if(StringLen(g_sigReasons) > 0)
    {
       ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);

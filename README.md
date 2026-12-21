@@ -8,9 +8,9 @@ or modifies orders.**
 
 Full design: `docs/PREDICTIVE-ENGINE_BLUEPRINT.md`.
 
-## Current status: Phase 4 - L2+L3 Predictor & Confidence
+## Current status: Phase 5 - L4 Decision & L5 Risk
 
-Phases 0-4 ship the contracts, the engine skeleton, the L0 data layer (Parquet +
+Phases 0-5 ship the contracts, the engine skeleton, the L0 data layer (Parquet +
 DuckDB bar store, FixtureFeed/MT5Feed, session calendar), the L1 market-state
 models (EWMA baseline, GJR-GARCH(1,1), 3-state Gaussian HMM, Kalman trend), the
 L2 fast-cutter layer (triple-barrier labels, causal feature builder v1.1 with
@@ -22,24 +22,34 @@ model registry (`data/models/registry.json`) and automatic reasons. A template
 only emits directional signals (`BUY`/`SELL`) when its walk-forward verdict is
 `VALIDATED`; when ML is trained it must not lose to the baseline on OOS Brier
 and profit factor. Otherwise the engine runs the `vol_regime_only` fallback and
-says so in `reasons`.
+says so in `reasons`. Phase 5 completes L4 and adds L5: `EV_net` now includes
+full cost (spread + commission + estimated swap), the throttle gate also checks
+the ATR14/ATR50 volatility band, and `core/risk.py` runs a seeded Student-t
+Monte Carlo over GARCH forecast sigma to produce `risk` (suggested lot, SL/TP
+pips, P(drawdown breach), ES 95%) plus a risk gate (lot_min, margin,
+max_positions, P(DD) limit). Templates `mean_reversion`, `breakout` and
+`conservative` join the registry; `GET /api/v1/signals` adds an observed
+`outcome` (`hit`/`miss`/`timeout`/`pending`/`none`); the WebUI shows a Risk &
+Sizing panel and outcome column, and the EA HUD prints the advisory risk line.
 
 | Component | Path | Notes |
 |---|---|---|
 | Contract schemas (v1.0.0) | `schemas/*.schema.json` | `signal`, `ea_snapshot`, `broker_profile`, `event` |
-| Engine | `core/` | `config.py`, `contracts.py`, `decision.py`, `data_feed.py`, `bar_store.py`, `mt5_feed.py`, `broker_profile.py`, `market_state.py`, `labeling.py`, `features.py`, `models.py`, `ml_eval.py`, `backtest.py`, `storage.py`, `signal_engine.py`, `server.py` |
+| Engine | `core/` | `config.py`, `contracts.py`, `decision.py`, `data_feed.py`, `bar_store.py`, `mt5_feed.py`, `broker_profile.py`, `market_state.py`, `labeling.py`, `features.py`, `models.py`, `ml_eval.py`, `backtest.py`, `risk.py`, `storage.py`, `signal_engine.py`, `server.py` |
 | Launcher | `StartPredictiveEngine.py` | Single command starts API + WebUI on fixed port 8089 |
 | WebUI | `webui/` | Vanilla HTML/CSS/JS, vendored Tailwind browser build, local SVG icons, fixed 2560x1440 layout; Decision Gauge with threshold band; Evaluation tab shows walk-forward folds, release gate, template comparison, ML calibration chart, ablation table and report JSON viewer; template dropdown in Settings |
 | EA Connector v0 | `PES_EA_Connector/Predictive_Engine_Connector.mq5` | Handshake, heartbeat, snapshot, signal polling (409/404), HUD, arrows/alerts only for `BUY`/`SELL` |
-| Config | `config/settings.yaml`, `config/templates/{trend_follow,vol_regime_only}.json`, `config/sessions_default.json`, `config/ea_indicators.json` | `market_state` (L1) and `backtest` (walk-forward + release gate) sections |
-| Tests | `tests/` | `pytest` suite covering schemas, decision derivation, config validation, API flow, gating, L0 data layer, L1 models, L2 labeling/features/backtest/gate |
+| Config | `config/settings.yaml`, `config/templates/{trend_follow,mean_reversion,breakout,conservative,vol_regime_only}.json`, `config/sessions_default.json`, `config/ea_indicators.json` | `market_state` (L1), `backtest` (walk-forward + release gate) and `risk` (sizing/Monte Carlo/gate) sections |
+| Tests | `tests/` | `pytest` suite covering schemas, decision derivation (exhaustive truth table), config validation, API flow, gating, L0 data layer, L1 models, L2 labeling/features/backtest/gate, and Phase 5 risk/Monte Carlo/EV cost/outcome |
 
-What Phase 4 does **not** do yet:
+What Phase 5 does **not** do yet:
 
 - No live MT5 data feed. The engine runs on `FixtureFeed` in tests; the launcher
   uses MT5 when available.
-- Risk layer and Monte Carlo (Phase 5).
+- The EA never trades; risk suggestions are advisory and the MQL5 HUD change has
+  not been compiled in CI (no MetaEditor on the build machine).
 - The holdout segment is frozen by template + protocol key and reused from cache.
+- The scoreboard run (Phase 6) and news/OSINT features are not included.
 
 ## Requirements
 
@@ -94,8 +104,8 @@ Errors use one envelope: `{"error": {"code": "...", "message": "...", "fields": 
 | GET | `/api/v1/health` | Liveness, version, phase |
 | GET | `/api/v1/status` | Engine, active context, last signal summary, data quality, market, EA state |
 | GET | `/api/v1/signal?symbol=&timeframe=` | Latest signal document (404 `NO_SIGNAL`, 409 `SYMBOL_MISMATCH`) |
-| GET | `/api/v1/signals` | Signal log (filters: `symbol`, `timeframe`, `status`, `action_label`, `template_id`; `limit`, `offset`) |
-| GET | `/api/v1/signals/{id}` | One archived signal |
+| GET | `/api/v1/signals` | Signal log (filters: `symbol`, `timeframe`, `status`, `action_label`, `template_id`; `limit`, `offset`); each item includes observed `outcome`/`outcome_detail` |
+| GET | `/api/v1/signals/{id}` | One archived signal with observed `outcome`/`outcome_detail` |
 | POST | `/api/v1/engine/recompute` | Evaluate the latest closed bar now |
 | POST | `/api/v1/engine/start` / `stop` / `shutdown` | Scheduler control |
 | GET / PUT | `/api/v1/settings` | Read or update validated settings (host/port/`schema_version` read-only) |

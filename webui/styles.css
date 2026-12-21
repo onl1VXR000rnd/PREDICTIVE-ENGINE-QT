@@ -625,6 +625,15 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .kv dt { color: var(--text-muted); }
 .kv dd { font-family: var(--font-data); overflow-wrap: anywhere; }
 
+.risk-note {
+  margin: var(--sp-3) 0 0;
+  padding-left: var(--sp-2);
+  border-left: 2px solid var(--warn);
+  color: var(--text-muted);
+  font-size: var(--fs-11);
+  line-height: var(--lh-body);
+}
+
 /* ------------------------------------------------------------------ overview */
 .overview-grid {
   display: grid;

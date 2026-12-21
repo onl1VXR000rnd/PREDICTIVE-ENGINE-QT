@@ -33,6 +33,8 @@ from core.decision import derive_decision
 from core.features import FEATURES_VERSION, attach_ea_features, attach_l1_snapshot, build_price_features
 from core.labeling import atr_series
 from core.market_state import KalmanTrend, MarketStateAnalyzer, MarketStateStore, _settings_fingerprint
+from core.labeling import resolve_signal_outcome
+from core.risk import RiskAssessment, atr_stats_from_bars, estimate_cost_pips, evaluate_risk
 from core.models import (
     MODEL_VERSION,
     build_model_matrix,
@@ -47,7 +49,7 @@ PHASE0_MODEL_ID = "stub_rule"
 PHASE0_MODEL_VERSION = "0.1.0"
 PHASE2_FEATURES_VERSION = "1.0.0-l1"
 PHASE3_FEATURES_VERSION = "1.1.0-p3"
-VALIDATED_BASELINES = ("trend_follow",)
+VALIDATED_BASELINES = ("trend_follow", "mean_reversion", "breakout")
 
 
 def utc_now() -> datetime:
@@ -523,6 +525,49 @@ class SignalEngine:
         with self._state_lock:
             return copy.deepcopy(self._last_signal) if self._last_signal is not None else None
 
+    def signal_outcome(
+        self,
+        doc: dict[str, Any],
+        *,
+        now: datetime | None = None,
+        cache: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Observasi outcome sinyal dari bar closed setelah bar entry (Fase 5)."""
+
+        try:
+            symbol = str(doc.get("symbol") or "").upper()
+            timeframe = str(doc.get("timeframe") or "").upper()
+            if not symbol or not timeframe:
+                return {"outcome": "none", "outcome_detail": None}
+            key = f"{symbol}:{timeframe}"
+            bucket = cache if cache is not None else {}
+            if key not in bucket:
+                tf_sec = tf_minutes(timeframe) * 60
+                bars = self.bar_store.get_bars(symbol, timeframe, limit=500)
+                pip = 0.0
+                snapshot = self.ea.latest_snapshot()
+                if snapshot is not None:
+                    try:
+                        snap_sym = snapshot["symbol"]
+                        pip = pip_size_from_point(float(snap_sym["point"]), int(snap_sym["digits"]))
+                    except (KeyError, TypeError, ValueError):
+                        pip = 0.0
+                if pip <= 0:
+                    feed_point = float(getattr(self.feed, "point", 0.01))
+                    feed_digits = int(getattr(self.feed, "digits", 2))
+                    pip = pip_size_from_point(feed_point, feed_digits) if feed_point > 0 else 0.0001
+                bucket[key] = (bars, tf_sec, pip)
+            bars, tf_sec, pip = bucket[key]
+            return resolve_signal_outcome(
+                doc,
+                bars,
+                pip_size=pip,
+                tf_seconds=tf_sec,
+                now=now or self.clock(),
+            )
+        except Exception:
+            return {"outcome": "none", "outcome_detail": None}
+
     def last_status(self) -> str | None:
         with self._state_lock:
             return self._last_status
@@ -761,7 +806,21 @@ class SignalEngine:
             tp_pips = float(template.labeling.k_tp) * atr_pips
             sl_pips = float(template.labeling.k_sl) * atr_pips
             gross = p_fav * tp_pips - p_adv * sl_pips
-            cost_pips = max(0.0, float(spread_pips))
+            tf_minutes_value = max(float(tf_seconds) / 60.0, 1e-6)
+            try:
+                profile_doc = self.profile.build(now=bar_close)
+            except Exception:
+                profile_doc = None
+            cost_pips = estimate_cost_pips(
+                spread_pips=float(spread_pips),
+                snapshot=snapshot,
+                profile_doc=profile_doc,
+                settings=settings,
+                direction=candidate,
+                horizon_bars=int(settings.symbol.horizon_bars),
+                tf_minutes=tf_minutes_value,
+                pip_size=pip_size,
+            )
             ev_net_pips = gross - cost_pips
             sigma_pips = 0.0
             if market_doc and market_doc.get("volatility"):
@@ -1009,6 +1068,13 @@ class SignalEngine:
                 pip_size = pip_size_from_point(feed_point, feed_digits) if feed_point > 0 else 0.0001
             spread_pips = round(max(0.0, spread_pips), 2)
             spread_ok = spread_pips <= risk.spread_max_pips
+            closed_bars: list[Bar] = []
+            if connected:
+                raw_bars = self.bar_store.get_bars(symbol, timeframe, limit=300)
+                closed_bars = [
+                    b for b in raw_bars if b.open_time_utc + timedelta(seconds=tf_seconds) <= bar_close
+                ]
+            atr_pips, atr_ratio = atr_stats_from_bars(closed_bars, pip_size=pip_size) if pip_size > 0 else (0.0, None)
             if snapshot is not None:
                 self.profile.record_snapshot(snapshot, now)
             self.profile.record_spread(now, spread_pips)
@@ -1084,6 +1150,11 @@ class SignalEngine:
                             throttle.append(
                                 f"Cooldown active: {remaining} bar(s) remaining after the last directional signal."
                             )
+                    if atr_ratio is not None and not (risk.vol_min_ratio <= atr_ratio <= risk.vol_max_ratio):
+                        throttle.append(
+                            f"Volatility ratio ATR14/ATR50 {atr_ratio:.2f} is outside the allowed band "
+                            f"[{risk.vol_min_ratio:.2f}, {risk.vol_max_ratio:.2f}]."
+                        )
                     if throttle:
                         status = "WAIT_THROTTLE"
                         status_reasons = throttle
@@ -1125,6 +1196,39 @@ class SignalEngine:
             probability = dict(overlay["probability"])
             confidence = float(overlay["confidence"])
             direction = str(overlay["direction"])
+            risk_assessment: RiskAssessment | None = None
+            if status == "OK":
+                sigma_h = 0.0
+                if market_doc is not None and isinstance(market_doc.get("volatility"), dict):
+                    sigma_h = float(market_doc["volatility"].get("forecast_sigma_pips") or 0.0)
+                try:
+                    profile_doc = self.profile.build(now=now)
+                except Exception:
+                    profile_doc = None
+                try:
+                    risk_assessment = evaluate_risk(
+                        direction=direction,
+                        template=template,
+                        settings=settings,
+                        snapshot=snapshot if (snapshot is not None and ea_online) else None,
+                        profile_doc=profile_doc,
+                        bars=closed_bars,
+                        symbol=symbol,
+                        broker_symbol=broker_symbol,
+                        pip_size=pip_size,
+                        spread_pips=spread_pips,
+                        sigma_horizon_pips=sigma_h,
+                        horizon_bars=settings.symbol.horizon_bars,
+                        tf_minutes=float(tf_min),
+                    )
+                except Exception as exc:
+                    risk_assessment = RiskAssessment(
+                        risk=None,
+                        allowed=False,
+                        gate_reasons=[f"Risk layer failed: {type(exc).__name__}: {exc}."],
+                    )
+            risk_doc = risk_assessment.risk if risk_assessment is not None else None
+            risk_layer_allow = bool(risk_assessment and risk_assessment.allowed and risk_doc is not None)
             decision = derive_decision(
                 status=status,
                 trend_regime=trend_regime,
@@ -1132,7 +1236,7 @@ class SignalEngine:
                 probability=probability,
                 confidence=confidence,
                 ev_net_pips=overlay["ev_net_pips"],
-                risk_layer_allow=False,
+                risk_layer_allow=risk_layer_allow,
                 theta_dir=decision_cfg.theta_dir,
                 theta_ev_pips=decision_cfg.theta_ev_pips,
             )
@@ -1183,6 +1287,18 @@ class SignalEngine:
                     )
                 else:
                     reasons.append("L1 market state unavailable: not enough closed bars for model fits.")
+                if risk_assessment is not None and risk_doc is not None:
+                    reasons.append(
+                        f"Risk layer ({risk_assessment.details.get('paths')} MC paths, seed "
+                        f"{risk_assessment.details.get('seed')}): lot {risk_doc['suggested_lot']:.2f}, "
+                        f"SL {risk_doc['stop_distance_pips']:.1f} pips, TP {risk_doc['take_profit_pips']:.1f} pips, "
+                        f"P(DD breach)={risk_doc['p_drawdown_breach']:.2%}, "
+                        f"ES95={risk_doc['expected_shortfall_pips']:.1f} pips (advisory)."
+                    )
+                if risk_assessment is not None:
+                    reasons.extend(risk_assessment.gate_reasons)
+                else:
+                    reasons.append("Risk layer unavailable; directional signals are blocked by the risk gate.")
             else:
                 reasons = list(status_reasons) + [
                     "No directional signal is emitted while the status gate is not OK."
@@ -1258,7 +1374,7 @@ class SignalEngine:
                 "volatility": copy.deepcopy(market_doc.get("volatility")) if market_doc else None,
                 "regime": copy.deepcopy(market_doc.get("regime")) if market_doc else None,
                 "trend": copy.deepcopy(market_doc.get("trend")) if market_doc else None,
-                "risk": None,
+                "risk": copy.deepcopy(risk_doc),
                 "data_quality": data_quality,
                 "reasons": reasons,
                 "data_hash": data_hash,
@@ -1267,6 +1383,7 @@ class SignalEngine:
                     "features_version": PHASE3_FEATURES_VERSION,
                     "notes": [
                         "phase_3_l2_fast_cutter",
+                        "phase_5_l4_l5_risk",
                         f"template_verdict={overlay['verdict']}",
                         "baseline_directional" if overlay["validated"] else "vol_regime_only_fallback",
                     ],
