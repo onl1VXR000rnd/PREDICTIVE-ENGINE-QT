@@ -1,0 +1,69 @@
+# =============================================================================
+# PREDICTIVE ENGINE - runtime settings (Phase 0)
+# Semua nilai di bawah bisa diubah lewat WebUI (Settings tab) atau file ini.
+# File ini ditulis ulang secara atomik oleh engine saat Apply dari WebUI.
+# =============================================================================
+
+schema_version: "1.0.0"
+
+general:
+  # Port server (read-only di WebUI; ubah di sini atau --port). Jika terpakai,
+  # engine otomatis mencoba port berikutnya hingga +10.
+  port: 8000
+  host: "127.0.0.1"          # lock: hanya loopback, tidak pernah expose
+  settle_delay_seconds: 2    # jeda setelah bar close sebelum komputasi
+  log_level: "INFO"          # DEBUG | INFO | WARNING | ERROR
+  open_browser_on_start: true
+  auto_start_engine: true
+  data_dir: "data"           # relatif ke root repo
+
+symbol:
+  symbol: "XAUUSD"           # satu simbol aktif (lock simbol/timeframe)
+  timeframe: "M15"           # M5 | M15 | M30 | H1 | H4 | D1
+  broker_suffix: ""          # mis. ".r" bila broker pakai suffix
+  horizon_bars: 4            # horizon prediksi dalam jumlah bar
+  backfill_bars: 30000       # jumlah bar history untuk backfill (Fase 1)
+  bars_required: 500         # minimum bar untuk status bukan INSUFFICIENT_DATA
+
+strategy:
+  template: "vol_regime_only"   # id template aktif (lihat config/templates/)
+
+decision:
+  theta_dir: 0.55            # ambang arah: p >= theta_dir
+  theta_margin: 0.05         # p_dn + theta_margin < p agar arah dipilih
+  theta_ev_pips: 0.0         # EV_net minimum (pips) untuk BUY/SELL
+  cooldown_bars: 4           # jeda minimal antar sinyal BUY/SELL (bar)
+
+risk:
+  risk_pct: 0.5              # % equity per posisi (saran sizing)
+  max_daily_dd_pct: 2.0      # batas drawdown harian
+  max_positions: 1
+  spread_max_pips: 4.0       # spread di atas ini -> WAIT_THROTTLE
+  vol_min_ratio: 0.5         # ATR ratio < min -> volatilitas terlalu rendah
+  vol_max_ratio: 3.0         # ATR ratio > max -> volatilitas ekstrem
+  commission_per_lot_override: null   # null = pakai broker_profile (Fase 1)
+
+ea:
+  heartbeat_seconds: 5       # interval heartbeat EA (referensi untuk EA)
+  timeout_seconds: 15        # tanpa heartbeat/snapshot > ini -> EA offline
+  snapshot_interval_seconds: 60
+  request_snapshot: false    # transient: minta EA kirim snapshot segera
+
+market_data:
+  calendar_mt5:
+    enabled: false
+    interval_seconds: 900
+  alpha_vantage:
+    enabled: false
+    api_key_obfuscated: ""   # disamarkan di WebUI; nilai asli tidak pernah di-log
+    interval_seconds: 3600
+    cache_ttl_seconds: 86400
+  osint:
+    enabled: false
+    interval_seconds: 1800
+    feeds: []                # daftar feed OSINT terpilih (Fase 7)
+
+logging:
+  level: "INFO"
+  max_lines: 2000            # baris maksimal buffer log di memori (WebUI Logs)
+  retain_days: 14            # rotasi berkas log harian

@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0.0",
+  "source": "fallback_default",
+  "timezone": "UTC",
+  "description": "Fallback trading sessions used when the active broker symbol reports no sessions. Approximate forex week in UTC: opens Sunday 21:00, closes Friday 21:00, with a daily 21:00-22:00 maintenance break. Day numbering follows the MQL5 convention: 0=Sunday .. 6=Saturday.",
+  "sessions": [
+    { "day": 0, "from_min": 1260, "to_min": 1439 },
+    { "day": 1, "from_min": 0, "to_min": 1259 },
+    { "day": 1, "from_min": 1320, "to_min": 1439 },
+    { "day": 2, "from_min": 0, "to_min": 1259 },
+    { "day": 2, "from_min": 1320, "to_min": 1439 },
+    { "day": 3, "from_min": 0, "to_min": 1259 },
+    { "day": 3, "from_min": 1320, "to_min": 1439 },
+    { "day": 4, "from_min": 0, "to_min": 1259 },
+    { "day": 4, "from_min": 1320, "to_min": 1439 },
+    { "day": 5, "from_min": 0, "to_min": 1259 }
+  ]
+}

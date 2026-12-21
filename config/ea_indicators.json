@@ -1,0 +1,5 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Indicator handles the EA Connector exports in its snapshot. Phase 0 ships an empty list: the EA reads terminal/account/symbol/chart data only. Phase 1 fills this list (RSI, ATR, EMA, MACD, BB, ADX via standard MQL5 indicator handles) and the EA picks it up from GET /api/v1/ea/config.",
+  "indicators": []
+}

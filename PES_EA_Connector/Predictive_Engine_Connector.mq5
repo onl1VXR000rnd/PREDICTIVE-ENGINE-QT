@@ -1,0 +1,592 @@
+//+------------------------------------------------------------------+
+//| Predictive_Engine_Connector.mq5                                  |
+//| PREDICTIVE ENGINE - EA Connector v0 (sinyal saja, tanpa trading) |
+//|                                                                  |
+//| EA ini TIDAK membuka, menutup, atau memodifikasi order.          |
+//| Tugasnya hanya:                                                  |
+//|   1. Handshake + heartbeat + snapshot ke engine lokal.           |
+//|   2. Polling sinyal (GET /api/v1/signal), tangani 409/404.       |
+//|   3. Kirim ACK sinyal yang ditampilkan.                          |
+//|   4. HUD di chart, panah sinyal, alert, dan log teks lokal.      |
+//|                                                                  |
+//| LANGKAH PASANG (sekali saja):                                    |
+//|   Tools > Options > Expert Advisors > Allow WebRequest for      |
+//|   listed URL, tambahkan: http://127.0.0.1:8000                   |
+//|   Lalu compile dan attach ke chart XAUUSD M15.                   |
+//|                                                                  |
+//| File resource ada di MQL5_resources/ dan di-include relatif.     |
+//| Pustaka standar MQL5 saja (tanpa DLL, tanpa #import).            |
+//+------------------------------------------------------------------+
+#property copyright "PREDICTIVE ENGINE"
+#property link      ""
+#property version   "1.00"
+#property description "PREDICTIVE ENGINE EA Connector v0 - signal display only, never trades."
+#property strict
+
+#include "MQL5_resources/PES_Json.mqh"
+#include "MQL5_resources/PES_Http.mqh"
+#include "MQL5_resources/PES_Snapshot.mqh"
+#include "MQL5_resources/PES_Hud.mqh"
+
+//--- Input EA
+input string InpEngineUrl             = "http://127.0.0.1:8000"; // Base URL engine (daftarkan di WebRequest whitelist)
+input int    InpHeartbeatSeconds      = 5;                        // Interval heartbeat (detik)
+input int    InpPollSeconds           = 2;                        // Interval polling sinyal (detik)
+input int    InpSnapshotSeconds       = 60;                       // Interval snapshot berkala (detik)
+input bool   InpShowHud               = true;                     // Tampilkan HUD di chart
+input int    InpHudCorner             = 0;                        // Pojok HUD: 0=kiri-atas, 1=kiri-bawah, 2=kanan-atas, 3=kanan-bawah
+input bool   InpAlertOnSignal         = true;                     // Popup Alert() untuk sinyal BUY/SELL baru
+input bool   InpPushNotification      = false;                    // SendNotification() ke mobile (butuh MetaQuotes ID)
+input bool   InpDrawArrows            = true;                     // Gambar panah untuk sinyal BUY/SELL
+input int    InpLogLevel              = 1;                        // Log level: 0=error, 1=info, 2=debug
+
+//--- State koneksi & sinyal terakhir
+bool     g_handshakeOk        = false;
+string   g_engineStatus       = "OFFLINE";
+string   g_lastError          = "";
+int      g_gmtOffsetMinutes   = 0;
+uint     g_tickHandshake      = 0;
+uint     g_tickHeartbeat      = 0;
+uint     g_tickPoll           = 0;
+uint     g_tickSnapshot       = 0;
+datetime g_lastBarTime        = 0;
+
+string   g_sigKey             = "";
+string   g_sigId              = "";
+string   g_sigAction          = "";
+string   g_sigGate            = "";
+string   g_sigDir             = "";
+string   g_sigStatus          = "";
+string   g_sigReasons         = "";
+string   g_sigStatusReasons   = "";
+string   g_sigExpires         = "";
+double   g_sigPUp             = 0.0;
+double   g_sigPDn             = 0.0;
+double   g_sigConf            = 0.0;
+datetime g_lastSignalUtc      = 0;
+
+//+------------------------------------------------------------------+
+//| Helper                                                           |
+//+------------------------------------------------------------------+
+string PeEngineUrl(const string path)
+{
+   string base = InpEngineUrl;
+   int len = StringLen(base);
+   while(len > 0 && StringGetCharacter(base, len - 1) == '/')
+   {
+      base = StringSubstr(base, 0, len - 1);
+      len--;
+   }
+   return base + path;
+}
+
+int PeChartTimeframeValid()
+{
+   return (StringLen(PeTfToString((ENUM_TIMEFRAMES)_Period)) > 0) ? 1 : 0;
+}
+
+ENUM_BASE_CORNER PeCorner()
+{
+   if(InpHudCorner == 1)
+      return CORNER_LEFT_LOWER;
+   if(InpHudCorner == 2)
+      return CORNER_RIGHT_UPPER;
+   if(InpHudCorner == 3)
+      return CORNER_RIGHT_LOWER;
+   return CORNER_LEFT_UPPER;
+}
+
+int PeGmtOffsetMinutes()
+{
+   long server = (long)TimeTradeServer();
+   long gmt = (long)TimeGMT();
+   long diff = server - gmt;
+   return (int)MathRound((double)diff / 60.0);
+}
+
+datetime PeParseIsoUtc(const string iso)
+{
+   //--- "YYYY-MM-DDTHH:MM:SSZ" -> "YYYY.MM.DD HH:MM:SS" untuk StringToTime
+   if(StringLen(iso) < 19)
+      return 0;
+   string s = iso;
+   StringReplace(s, "-", ".");
+   StringReplace(s, "T", " ");
+   if(StringLen(s) > 19)
+      s = StringSubstr(s, 0, 19);
+   return StringToTime(s);
+}
+
+string PeClip(const string text, const int maxLen)
+{
+   if(StringLen(text) <= maxLen)
+      return text;
+   return StringSubstr(text, 0, maxLen - 3) + "...";
+}
+
+void PeLog(const int level, const string msg)
+{
+   if(level > InpLogLevel)
+      return;
+   string dir = "PredictiveEngine";
+   FolderCreate(dir);
+   string fname = dir + "\\ea_log_" + TimeToString(TimeGMT(), TIME_DATE) + ".txt";
+   int h = FileOpen(fname, FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI);
+   if(h == INVALID_HANDLE)
+      return;
+   FileSeek(h, 0, SEEK_END);
+   string lvl = "INFO";
+   if(level == 0)
+      lvl = "ERROR";
+   else if(level >= 2)
+      lvl = "DEBUG";
+   FileWriteString(h, TimeToString(TimeGMT(), TIME_DATE | TIME_SECONDS) + " [" + lvl + "] " + msg + "\r\n");
+   FileClose(h);
+}
+
+void PeMarkOffline(const string reason)
+{
+   if(g_handshakeOk || g_engineStatus != "OFFLINE")
+      PeLog(0, "engine offline: " + reason);
+   g_handshakeOk = false;
+   g_engineStatus = "OFFLINE";
+   g_lastError = reason;
+}
+
+//+------------------------------------------------------------------+
+//| Handshake + config indikator                                     |
+//+------------------------------------------------------------------+
+bool PeSendHandshake()
+{
+   string loginHash = PeSha256Hex(IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)));
+   if(StringLen(loginHash) < 10)
+      loginHash = "";
+
+   string body = "{";
+   body += "\"schema_version\":" + PeJStr(PE_SCHEMA_VERSION);
+   body += ",\"ea_version\":" + PeJStr(PE_EA_VERSION);
+   body += ",\"symbol\":" + PeJStr(_Symbol);
+   body += ",\"timeframe\":" + PeJStr(PeTfToString((ENUM_TIMEFRAMES)_Period));
+   if(StringLen(loginHash) > 0)
+      body += ",\"account_login_hash\":" + PeJStr(loginHash);
+   body += ",\"terminal\":{";
+   body += "\"company\":" + PeJStr(TerminalInfoString(TERMINAL_COMPANY));
+   body += ",\"name\":" + PeJStr(TerminalInfoString(TERMINAL_NAME));
+   body += ",\"build\":" + IntegerToString((int)TerminalInfoInteger(TERMINAL_BUILD));
+   body += ",\"language\":" + PeJStr(TerminalInfoString(TERMINAL_LANGUAGE));
+   body += "}}";
+
+   string resp = "";
+   int lerr = 0;
+   int code = PeHttpPost(PeEngineUrl("/api/v1/ea/handshake"), body, resp, lerr, 2500);
+   if(code == 200)
+   {
+      if(!g_handshakeOk)
+         PeLog(1, "handshake OK with engine " + InpEngineUrl);
+      g_handshakeOk = true;
+      g_engineStatus = "ONLINE";
+      g_lastError = "";
+      return true;
+   }
+   g_lastError = PeHttpErrorText(code, lerr);
+   if(code > 0)
+      g_lastError += " - " + PeClip(resp, 160);
+   PeMarkOffline(g_lastError);
+   return false;
+}
+
+void PeFetchConfig()
+{
+   string resp = "";
+   int lerr = 0;
+   int code = PeHttpGet(PeEngineUrl("/api/v1/ea/config"), resp, lerr, 2500);
+   bool ok = (code == 200);
+   PeInitIndicators(ok ? resp : "", ok, PeTfToString((ENUM_TIMEFRAMES)_Period));
+   if(!ok)
+      PeLog(1, "config fetch failed (" + PeHttpErrorText(code, lerr) + "); using embedded default indicator list");
+}
+
+//+------------------------------------------------------------------+
+//| Heartbeat                                                        |
+//+------------------------------------------------------------------+
+void PeSendHeartbeat()
+{
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   if(bid <= 0 || ask <= 0)
+   {
+      PeLog(2, "heartbeat skipped: no quote yet");
+      return;
+   }
+   if(ask < bid)
+      ask = bid;
+   int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+   int spreadPoints = (int)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+
+   string body = "{";
+   body += "\"schema_version\":" + PeJStr(PE_SCHEMA_VERSION);
+   body += ",\"ea_version\":" + PeJStr(PE_EA_VERSION);
+   body += ",\"sent_utc\":" + PeJStr(PeIsoUtc(TimeGMT()));
+   body += ",\"connected\":" + PeJBool((bool)TerminalInfoInteger(TERMINAL_CONNECTED));
+   body += ",\"trade_allowed\":" + PeJBool((bool)TerminalInfoInteger(TERMINAL_TRADE_ALLOWED));
+   body += ",\"symbol\":" + PeJStr(_Symbol);
+   body += ",\"timeframe\":" + PeJStr(PeTfToString((ENUM_TIMEFRAMES)_Period));
+   body += ",\"bid\":" + PeJNum(bid, digits);
+   body += ",\"ask\":" + PeJNum(ask, digits);
+   body += ",\"spread_points\":" + IntegerToString(spreadPoints);
+   body += "}";
+
+   string resp = "";
+   int lerr = 0;
+   int code = PeHttpPost(PeEngineUrl("/api/v1/ea/heartbeat"), body, resp, lerr, 2000);
+   if(code == 200)
+   {
+      g_engineStatus = "ONLINE";
+      g_lastError = "";
+      if(PeJsonGetString(resp, "request_snapshot", 0) == "true")
+         PeSendSnapshot();
+      return;
+   }
+   if(code == 409)
+   {
+      //--- 409 = chart tidak cocok dengan konteks aktif engine
+      g_engineStatus = "MISMATCH";
+      g_lastError = "chart mismatch: " + (_Symbol + " " + PeTfToString((ENUM_TIMEFRAMES)_Period));
+      return;
+   }
+   g_lastError = PeHttpErrorText(code, lerr);
+   PeMarkOffline(g_lastError);
+}
+
+//+------------------------------------------------------------------+
+//| Snapshot                                                         |
+//+------------------------------------------------------------------+
+void PeSendSnapshot()
+{
+   g_gmtOffsetMinutes = PeGmtOffsetMinutes();
+   string body = PeBuildSnapshot(PE_EA_VERSION, g_gmtOffsetMinutes);
+   string resp = "";
+   int lerr = 0;
+   int code = PeHttpPost(PeEngineUrl("/api/v1/ea/snapshot"), body, resp, lerr, 3000);
+   if(code == 200)
+   {
+      PeLog(2, "snapshot accepted (" + IntegerToString(StringLen(body)) + " bytes)");
+      return;
+   }
+   if(code == 422)
+   {
+      PeLog(0, "snapshot rejected (422): " + PeClip(resp, 300));
+      g_lastError = "snapshot rejected (422)";
+      return;
+   }
+   g_lastError = PeHttpErrorText(code, lerr);
+   PeMarkOffline(g_lastError);
+}
+
+//+------------------------------------------------------------------+
+//| ACK sinyal                                                       |
+//+------------------------------------------------------------------+
+void PeSendAck(const string key, const string id, const string status)
+{
+   string body = "{";
+   body += "\"idempotency_key\":" + PeJStr(key);
+   if(StringLen(id) > 0)
+      body += ",\"signal_id\":" + PeJStr(id);
+   body += ",\"status\":" + PeJStr(status);
+   body += ",\"sent_utc\":" + PeJStr(PeIsoUtc(TimeGMT()));
+   body += "}";
+   string resp = "";
+   int lerr = 0;
+   int code = PeHttpPost(PeEngineUrl("/api/v1/ea/signal-ack"), body, resp, lerr, 2000);
+   if(code != 200)
+      PeLog(1, "signal-ack failed: " + PeHttpErrorText(code, lerr));
+}
+
+//+------------------------------------------------------------------+
+//| Polling sinyal + tampilan                                        |
+//+------------------------------------------------------------------+
+void PeHandleNewSignal()
+{
+   bool directional = (g_sigAction == "BUY" || g_sigAction == "SELL");
+   if(!directional)
+      return;
+   string tag = g_sigId;
+   if(StringLen(tag) > 8)
+      tag = StringSubstr(tag, StringLen(tag) - 8);
+   if(StringLen(tag) == 0)
+      tag = IntegerToString((int)(TimeGMT() % 100000));
+
+   if(InpDrawArrows)
+   {
+      MqlRates rates[];
+      ArraySetAsSeries(rates, true);
+      double price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      datetime barTime = iTime(_Symbol, (ENUM_TIMEFRAMES)_Period, 0);
+      if(CopyRates(_Symbol, (ENUM_TIMEFRAMES)_Period, 0, 1, rates) == 1)
+      {
+         price = (g_sigAction == "BUY") ? rates[0].low - 40 * _Point : rates[0].high + 40 * _Point;
+         if(barTime == 0)
+            barTime = rates[0].time;
+      }
+      PeDrawSignalArrow(g_sigAction == "BUY", barTime, price, tag);
+   }
+
+   string text = "PREDICTIVE ENGINE: " + g_sigAction + " " + _Symbol + " " +
+                 PeTfToString((ENUM_TIMEFRAMES)_Period) + " | gate " + g_sigGate +
+                 " | p_up " + DoubleToString(g_sigPUp, 2) + " p_dn " + DoubleToString(g_sigPDn, 2) +
+                 " | status " + g_sigStatus;
+   PeLog(1, text);
+   if(InpAlertOnSignal)
+      Alert(text);
+   if(InpPushNotification)
+      SendNotification(text);
+}
+
+void PePollSignal()
+{
+   string chartTf = PeTfToString((ENUM_TIMEFRAMES)_Period);
+   string url = PeEngineUrl("/api/v1/signal?symbol=" + _Symbol + "&timeframe=" + chartTf);
+   string resp = "";
+   int lerr = 0;
+   int code = PeHttpGet(url, resp, lerr, 2000);
+
+   if(code == 200)
+   {
+      g_engineStatus = "ONLINE";
+      g_lastError = "";
+      string id = PeJsonGetString(resp, "id", 0);
+      string key = PeJsonGetString(resp, "idempotency_key", 0);
+      if(StringLen(key) == 0)
+         key = id;
+      g_sigId = id;
+      g_sigAction = PeJsonGetString(resp, "action_label", 0);
+      g_sigGate = PeJsonGetString(resp, "gate", 0);
+      g_sigDir = PeJsonGetString(resp, "direction", 0);
+      g_sigStatus = PeJsonGetString(resp, "status", 0);
+      g_sigExpires = PeJsonGetString(resp, "expires_at_utc", 0);
+      g_sigReasons = PeJsonGetStringArray(resp, "reasons", 2);
+      g_sigStatusReasons = PeJsonGetStringArray(resp, "status_reasons", 2);
+
+      string probObj = PeJsonGetObject(resp, "probability");
+      g_sigPUp = PeJsonGetNumber(probObj, "up", 0.0, 0);
+      g_sigPDn = PeJsonGetNumber(probObj, "down", 0.0, 0);
+      g_sigConf = PeJsonGetNumber(resp, "confidence", 0.0, 0);
+      g_lastSignalUtc = TimeGMT();
+
+      if(StringLen(key) > 0 && key != g_sigKey)
+      {
+         g_sigKey = key;
+         PeHandleNewSignal();
+         PeSendAck(key, id, "displayed");
+      }
+      return;
+   }
+   if(code == 409)
+   {
+      //--- Symbol/timeframe chart tidak cocok dengan konteks aktif engine
+      g_engineStatus = "MISMATCH";
+      g_sigStatusReasons = "Chart does not match engine active symbol/timeframe (HTTP 409)";
+      g_sigAction = "WAIT";
+      g_sigGate = "WAIT";
+      g_lastError = "409 symbol/timeframe mismatch";
+      return;
+   }
+   if(code == 404)
+   {
+      //--- Belum ada sinyal (NO_SIGNAL) -> bukan error koneksi
+      g_engineStatus = "ONLINE";
+      g_sigAction = "NO SIGNAL YET";
+      g_sigGate = "-";
+      g_sigDir = "-";
+      g_sigStatus = "-";
+      g_sigReasons = "Waiting for the next bar close or Recompute in the WebUI.";
+      g_sigStatusReasons = "";
+      g_sigExpires = "";
+      g_lastError = "";
+      return;
+   }
+   g_lastError = PeHttpErrorText(code, lerr);
+   PeMarkOffline(g_lastError);
+}
+
+//+------------------------------------------------------------------+
+//| HUD                                                              |
+//+------------------------------------------------------------------+
+void PeUpdateHud()
+{
+   if(!InpShowHud)
+      return;
+   string chartTf = PeTfToString((ENUM_TIMEFRAMES)_Period);
+   string lines[];
+   color  colors[];
+   ArrayResize(lines, 0);
+   ArrayResize(colors, 0);
+
+   string statusLine = "ENGINE  : " + g_engineStatus + "  " + InpEngineUrl;
+   color statusColor = clrSilver;
+   if(g_engineStatus == "ONLINE")
+      statusColor = clrLime;
+   else if(g_engineStatus == "MISMATCH")
+      statusColor = clrOrange;
+   else
+      statusColor = clrTomato;
+
+   string expiresInfo = "-";
+   if(StringLen(g_sigExpires) >= 19)
+   {
+      datetime expDt = PeParseIsoUtc(g_sigExpires);
+      long remain = (long)expDt - (long)TimeGMT();
+      if(remain > 0)
+         expiresInfo = g_sigExpires + " (" + IntegerToString((int)(remain / 60)) + "m left)";
+      else
+         expiresInfo = g_sigExpires + " (expired)";
+   }
+
+   string actionLine = "SIGNAL  : " + (StringLen(g_sigAction) > 0 ? g_sigAction : "-") +
+                       "   GATE " + (StringLen(g_sigGate) > 0 ? g_sigGate : "-") +
+                       "   DIR " + (StringLen(g_sigDir) > 0 ? g_sigDir : "-");
+   color actionColor = clrSilver;
+   if(g_sigAction == "BUY")
+      actionColor = clrLime;
+   else if(g_sigAction == "SELL")
+      actionColor = clrTomato;
+   else if(g_sigAction == "HOLD" || g_sigAction == "WAIT_THROTTLE" || g_sigAction == "MARKET_CLOSED" || g_sigAction == "INSUFFICIENT_DATA")
+      actionColor = clrOrange;
+
+   int n = 0;
+   ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+   lines[n] = "PREDICTIVE ENGINE  |  EA CONNECTOR v" + PE_EA_VERSION + "  (signal only)";
+   colors[n] = clrAqua; n++;
+   ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+   lines[n] = statusLine; colors[n] = statusColor; n++;
+   ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+   lines[n] = "CHART   : " + _Symbol + "  " + chartTf + "   GMT" + (g_gmtOffsetMinutes >= 0 ? "+" : "") + IntegerToString(g_gmtOffsetMinutes / 60) + ":" + StringFormat("%02d", MathAbs(g_gmtOffsetMinutes % 60));
+   colors[n] = clrSilver; n++;
+   ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+   lines[n] = actionLine; colors[n] = actionColor; n++;
+   ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+   lines[n] = "PROB    : UP " + DoubleToString(g_sigPUp, 2) + "  DOWN " + DoubleToString(g_sigPDn, 2) +
+              "  CONF " + DoubleToString(g_sigConf * 100.0, 1) + "%  STATUS " + (StringLen(g_sigStatus) > 0 ? g_sigStatus : "-");
+   colors[n] = clrSilver; n++;
+   ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+   lines[n] = "EXPIRES : " + expiresInfo; colors[n] = clrSilver; n++;
+   if(StringLen(g_sigReasons) > 0)
+   {
+      ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+      lines[n] = "REASON  : " + PeClip(g_sigReasons, 74); colors[n] = clrSilver; n++;
+   }
+   if(StringLen(g_sigStatusReasons) > 0)
+   {
+      ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+      lines[n] = "GATE    : " + PeClip(g_sigStatusReasons, 74); colors[n] = clrOrange; n++;
+   }
+   if(StringLen(g_lastError) > 0)
+   {
+      ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+      lines[n] = "ERROR   : " + PeClip(g_lastError, 74); colors[n] = clrTomato; n++;
+   }
+
+   PeHudShow(lines, colors, (int)PeCorner());
+}
+
+//+------------------------------------------------------------------+
+//| Event handler                                                    |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   if(!PeChartTimeframeValid())
+   {
+      Print("PREDICTIVE ENGINE: unsupported chart timeframe. Use M5, M15, M30, H1, H4 or D1.");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   if(InpHeartbeatSeconds < 1)
+      Print("PREDICTIVE ENGINE: InpHeartbeatSeconds < 1, fallback ke 5.");
+   g_gmtOffsetMinutes = PeGmtOffsetMinutes();
+   g_lastBarTime = iTime(_Symbol, (ENUM_TIMEFRAMES)_Period, 0);
+   g_engineStatus = "OFFLINE";
+   g_lastError = "";
+
+   uint nowTick = GetTickCount();
+   g_tickHandshake = nowTick;
+   g_tickHeartbeat = nowTick;
+   g_tickPoll = nowTick;
+   g_tickSnapshot = nowTick;
+
+   if(PeSendHandshake())
+      PeFetchConfig();
+
+   EventSetTimer(1);
+   PeLog(1, "EA initialized on " + _Symbol + " " + PeTfToString((ENUM_TIMEFRAMES)_Period));
+   PeUpdateHud();
+   return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   PeReleaseIndicators();
+   PeHudDelete();
+   PeDeleteSignalArrows();
+   PeLog(1, "EA deinitialized (reason " + IntegerToString(reason) + ")");
+}
+
+void OnTick()
+{
+   //--- Tidak dipakai: semua aksi berjalan di OnTimer agar beban chart tetap kecil.
+}
+
+void OnTimer()
+{
+   uint nowTick = GetTickCount();
+
+   //--- Retry handshake tiap 5 detik selama belum tersambung
+   if(!g_handshakeOk && (uint)(nowTick - g_tickHandshake) >= 5000)
+   {
+      g_tickHandshake = nowTick;
+      if(PeSendHandshake())
+      {
+         PeFetchConfig();
+         g_tickHeartbeat = nowTick;
+         g_tickPoll = nowTick;
+         g_tickSnapshot = nowTick;
+      }
+      PeUpdateHud();
+      return;
+   }
+
+   if(g_handshakeOk)
+   {
+      int hbMs = (InpHeartbeatSeconds < 1 ? 5 : InpHeartbeatSeconds) * 1000;
+      if((uint)(nowTick - g_tickHeartbeat) >= (uint)hbMs)
+      {
+         g_tickHeartbeat = nowTick;
+         PeSendHeartbeat();
+      }
+      int pollMs = (InpPollSeconds < 1 ? 2 : InpPollSeconds) * 1000;
+      if(g_handshakeOk && (uint)(nowTick - g_tickPoll) >= (uint)pollMs)
+      {
+         g_tickPoll = nowTick;
+         PePollSignal();
+      }
+      int snapMs = (InpSnapshotSeconds < 10 ? 10 : InpSnapshotSeconds) * 1000;
+      if(g_handshakeOk && (uint)(nowTick - g_tickSnapshot) >= (uint)snapMs)
+      {
+         g_tickSnapshot = nowTick;
+         PeSendSnapshot();
+      }
+      //--- Snapshot tambahan tepat setelah bar baru terbentuk (bar lama close)
+      if(g_handshakeOk)
+      {
+         datetime curBar = iTime(_Symbol, (ENUM_TIMEFRAMES)_Period, 0);
+         if(curBar > 0 && curBar != g_lastBarTime)
+         {
+            bool firstSeen = (g_lastBarTime == 0);
+            g_lastBarTime = curBar;
+            if(!firstSeen)
+               PeSendSnapshot();
+         }
+      }
+   }
+   PeUpdateHud();
+}
+//+------------------------------------------------------------------+

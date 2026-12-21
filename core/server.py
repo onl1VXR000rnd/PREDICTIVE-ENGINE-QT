@@ -1,0 +1,545 @@
+"""FastAPI server Fase 0: health/status/settings/signal stub + endpoint EA + SSE + WebUI statis.
+
+Semua error memakai format standar:
+{"error": {"code": "...", "message": "...", "fields": {...}}}
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import time
+from datetime import datetime
+from http import HTTPStatus
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+if __package__ in (None, ""):
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from core import ENGINE_NAME, ENGINE_VERSION, PHASE, SCHEMA_VERSION
+from core.config import REPO_ROOT, ConfigError, ConfigStore, SettingsValidationError
+from core.contracts import ContractError, format_utc, validate_document
+from core.data_feed import DataFeed, FixtureFeed
+from core.signal_engine import EaSession, EventBus, SignalEngine, utc_now
+from core.storage import Storage
+
+_UTC_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+_SYMBOL_PATTERN = r"^[A-Z0-9][A-Z0-9._#-]{1,31}$"
+_TIMEFRAMES = ("M5", "M15", "M30", "H1", "H4", "D1")
+_LEVELS = ("DEBUG", "INFO", "WARN", "ERROR")
+
+
+class ApiError(Exception):
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        fields: dict[str, str] | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.fields = fields
+        super().__init__(message)
+
+
+def error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    fields: dict[str, str] | None = None,
+) -> JSONResponse:
+    body: dict[str, Any] = {"error": {"code": code, "message": message, "fields": fields or {}}}
+    return JSONResponse(status_code=status_code, content=body)
+
+
+# ------------------------------------------------------------------ request DTO
+class EaTerminalInfo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    company: str = Field(default="", max_length=120)
+    name: str = Field(default="", max_length=120)
+    build: int = Field(default=0, ge=0)
+    language: str = Field(default="", max_length=64)
+
+
+class EaHandshakeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["1.0.0"] = "1.0.0"
+    ea_version: str = Field(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")
+    symbol: str = Field(pattern=_SYMBOL_PATTERN)
+    timeframe: Literal["M5", "M15", "M30", "H1", "H4", "D1"]
+    account_login_hash: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
+    terminal: EaTerminalInfo | None = None
+
+
+class EaHeartbeatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["1.0.0"] = "1.0.0"
+    ea_version: str = Field(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+$")
+    sent_utc: str = Field(pattern=_UTC_PATTERN)
+    connected: bool
+    trade_allowed: bool
+    symbol: str = Field(pattern=_SYMBOL_PATTERN)
+    timeframe: Literal["M5", "M15", "M30", "H1", "H4", "D1"]
+    bid: float = Field(gt=0)
+    ask: float = Field(gt=0)
+    spread_points: int = Field(ge=0)
+
+    @field_validator("ask")
+    @classmethod
+    def _ask_not_below_bid(cls, value: float, info) -> float:
+        bid = info.data.get("bid")
+        if bid is not None and value < bid:
+            raise ValueError("ask must be >= bid")
+        return value
+
+
+class EaSignalAckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str = Field(min_length=1, max_length=300)
+    signal_id: str | None = Field(default=None, min_length=1, max_length=160)
+    status: Literal["received", "displayed", "ignored", "expired"]
+    sent_utc: str | None = Field(default=None, pattern=_UTC_PATTERN)
+
+
+def _sse_format(event: dict[str, Any]) -> str:
+    """Format satu event menjadi frame SSE (`data: <json>\\n\\n`)."""
+
+    return f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
+
+
+# -------------------------------------------------------------------- app factory
+def create_app(
+    *,
+    store: ConfigStore | None = None,
+    feed: DataFeed | None = None,
+    data_dir: Path | str | None = None,
+    clock: Callable[[], datetime] | None = None,
+    webui_dir: Path | str | None = None,
+    shutdown_callback: Callable[[], None] | None = None,
+) -> FastAPI:
+    """Bangun aplikasi FastAPI lengkap dengan store, storage, event bus, EA session, engine."""
+
+    if store is None:
+        store = ConfigStore()
+    if feed is None:
+        feed = FixtureFeed()
+    if clock is None:
+        clock = feed.clock or utc_now
+
+    settings = store.settings
+    resolved_data_dir = Path(data_dir) if data_dir is not None else REPO_ROOT / settings.general.data_dir
+    storage = Storage(resolved_data_dir)
+    bus = EventBus(clock=clock, max_lines=settings.logging.max_lines, storage=storage)
+    ea = EaSession(store=store, bus=bus, storage=storage, clock=clock)
+    engine = SignalEngine(store=store, feed=feed, storage=storage, ea=ea, bus=bus, clock=clock)
+
+    app = FastAPI(
+        title=f"{ENGINE_NAME} API",
+        version=ENGINE_VERSION,
+        description="Phase 0 API: health, status, settings, signal stub, EA connector, events.",
+        docs_url="/api/docs",
+        redoc_url=None,
+        openapi_url="/api/openapi.json",
+    )
+    app.state.store = store
+    app.state.feed = feed
+    app.state.storage = storage
+    app.state.bus = bus
+    app.state.ea = ea
+    app.state.engine = engine
+    app.state.clock = clock
+    app.state.shutdown_callback = shutdown_callback
+    app.state.started_monotonic = time.monotonic()
+    app.state.started_utc = format_utc(clock())
+
+    def uptime_seconds() -> float:
+        return round(time.monotonic() - app.state.started_monotonic, 3)
+
+    # ------------------------------------------------------------ error handlers
+    @app.exception_handler(ApiError)
+    async def _api_error_handler(_request: Request, exc: ApiError) -> JSONResponse:
+        return error_response(exc.status_code, exc.code, exc.message, exc.fields)
+
+    @app.exception_handler(SettingsValidationError)
+    async def _settings_error_handler(_request: Request, exc: SettingsValidationError) -> JSONResponse:
+        return error_response(422, "VALIDATION_ERROR", "Settings validation failed.", exc.fields)
+
+    @app.exception_handler(ContractError)
+    async def _contract_error_handler(_request: Request, exc: ContractError) -> JSONResponse:
+        fields: dict[str, str] = {}
+        for item in exc.errors:
+            path, _, message = item.partition(": ")
+            fields[path or "<root>"] = message or item
+        return error_response(
+            422,
+            "VALIDATION_ERROR",
+            f"{exc.contract} contract validation failed.",
+            fields,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _request_validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        fields: dict[str, str] = {}
+        for err in exc.errors():
+            loc = ".".join(str(part) for part in err.get("loc", ())) or "<root>"
+            fields[loc] = str(err.get("msg", "invalid value"))
+        return error_response(422, "VALIDATION_ERROR", "Request validation failed.", fields)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error_handler(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        try:
+            code = HTTPStatus(exc.status_code).name
+        except ValueError:
+            code = "HTTP_ERROR"
+        return error_response(exc.status_code, code, str(exc.detail))
+
+    @app.exception_handler(ConfigError)
+    async def _config_error_handler(_request: Request, exc: ConfigError) -> JSONResponse:
+        return error_response(500, "CONFIG_ERROR", str(exc))
+
+    @app.exception_handler(Exception)
+    async def _unhandled_error_handler(_request: Request, exc: Exception) -> JSONResponse:
+        # Detail exception hanya masuk log engine, tidak dikirim ke client.
+        try:
+            bus.publish("ERROR", "error", f"Unhandled server error: {type(exc).__name__}: {exc}")
+        except Exception:
+            pass
+        return error_response(500, "INTERNAL_ERROR", "Unexpected server error.")
+
+    # ------------------------------------------------------------------- system
+    @app.get("/api/v1/health", tags=["system"])
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "service": ENGINE_NAME,
+            "version": ENGINE_VERSION,
+            "phase": PHASE,
+            "schema_version": SCHEMA_VERSION,
+            "uptime_seconds": uptime_seconds(),
+        }
+
+    @app.get("/api/v1/status", tags=["system"])
+    def status() -> dict[str, Any]:
+        current = store.settings
+        now = clock()
+        template = store.registry.get(current.strategy.template)
+        last_signal = engine.last_signal()
+        signal_summary = None
+        if last_signal is not None:
+            signal_summary = {
+                "id": last_signal["id"],
+                "action_label": last_signal["action_label"],
+                "action": last_signal["action"],
+                "gate": last_signal["gate"],
+                "direction": last_signal["direction"],
+                "status": last_signal["status"],
+                "trend_regime": last_signal["trend_regime"],
+                "probability": last_signal["probability"],
+                "confidence": last_signal["confidence"],
+                "generated_utc": last_signal["generated_utc"],
+                "expires_at_utc": last_signal["expires_at_utc"],
+                "as_of_bar_close_utc": last_signal["as_of_bar_close_utc"],
+                "status_reasons": last_signal["status_reasons"],
+                "reasons": last_signal["reasons"],
+            }
+        last_cycle = engine.last_cycle_utc()
+        return {
+            "service": {"name": ENGINE_NAME, "version": ENGINE_VERSION, "phase": PHASE, "schema_version": SCHEMA_VERSION},
+            "server_utc": format_utc(now),
+            "engine": {
+                "running": engine.is_running,
+                "started_utc": app.state.started_utc,
+                "uptime_seconds": uptime_seconds(),
+                "last_cycle_utc": format_utc(last_cycle) if last_cycle is not None else None,
+            },
+            "active": {
+                "symbol": current.symbol.symbol,
+                "broker_symbol": f"{current.symbol.symbol}{current.symbol.broker_suffix}",
+                "timeframe": current.symbol.timeframe,
+                "horizon_bars": current.symbol.horizon_bars,
+                "template_id": template.id,
+                "template_version": template.version,
+                "template_name": template.name,
+                "template_status": template.status,
+                "feed": feed.name,
+            },
+            "status": engine.last_status(),
+            "signal": signal_summary,
+            "data_quality": engine.last_data_quality(),
+            "market": engine.last_market(),
+            "ea": ea.state_snapshot(now),
+        }
+
+    # ------------------------------------------------------------------- signal
+    @app.get("/api/v1/signal", tags=["signal"])
+    def get_signal(
+        symbol: str | None = Query(default=None, max_length=32),
+        timeframe: str | None = Query(default=None, max_length=4),
+    ) -> JSONResponse:
+        current = store.settings
+        active_symbol = current.symbol.symbol
+        active_broker = f"{active_symbol}{current.symbol.broker_suffix}"
+        active_timeframe = current.symbol.timeframe
+        if symbol is not None or timeframe is not None:
+            requested_symbol = (symbol or active_symbol).upper()
+            requested_timeframe = (timeframe or active_timeframe).upper()
+            if requested_symbol not in (active_symbol, active_broker) or requested_timeframe != active_timeframe:
+                raise ApiError(
+                    409,
+                    "SYMBOL_MISMATCH",
+                    f"Active engine symbol/timeframe is {active_symbol}/{active_timeframe}; "
+                    f"requested {requested_symbol}/{requested_timeframe}.",
+                )
+        last_signal = engine.last_signal()
+        if last_signal is None:
+            raise ApiError(
+                404,
+                "NO_SIGNAL",
+                f"No signal has been computed yet for {active_symbol}/{active_timeframe}.",
+            )
+        return JSONResponse(content=last_signal)
+
+    @app.get("/api/v1/signals", tags=["signal"])
+    def list_signals(
+        limit: int = Query(default=50, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+        symbol: str | None = Query(default=None, max_length=32),
+        timeframe: str | None = Query(default=None, max_length=4),
+        status_filter: str | None = Query(default=None, alias="status", max_length=32),
+        action_label: str | None = Query(default=None, max_length=32),
+        template_id: str | None = Query(default=None, max_length=32),
+    ) -> dict[str, Any]:
+        docs = storage.read_signal_log()
+        matched: list[dict[str, Any]] = []
+        for doc in reversed(docs):
+            if symbol and doc.get("symbol") != symbol.upper():
+                continue
+            if timeframe and doc.get("timeframe") != timeframe.upper():
+                continue
+            if status_filter and doc.get("status") != status_filter:
+                continue
+            if action_label and doc.get("action_label") != action_label:
+                continue
+            if template_id and doc.get("preset", {}).get("template_id") != template_id:
+                continue
+            matched.append(doc)
+        items = []
+        for doc in matched[offset : offset + limit]:
+            items.append(
+                {
+                    "id": doc.get("id"),
+                    "symbol": doc.get("symbol"),
+                    "timeframe": doc.get("timeframe"),
+                    "template_id": doc.get("preset", {}).get("template_id"),
+                    "as_of_bar_close_utc": doc.get("as_of_bar_close_utc"),
+                    "generated_utc": doc.get("generated_utc"),
+                    "expires_at_utc": doc.get("expires_at_utc"),
+                    "status": doc.get("status"),
+                    "action_label": doc.get("action_label"),
+                    "action": doc.get("action"),
+                    "gate": doc.get("gate"),
+                    "direction": doc.get("direction"),
+                    "trend_regime": doc.get("trend_regime"),
+                    "probability": doc.get("probability"),
+                    "confidence": doc.get("confidence"),
+                }
+            )
+        return {"total": len(matched), "limit": limit, "offset": offset, "items": items}
+
+    @app.get("/api/v1/signals/{signal_id}", tags=["signal"])
+    def get_signal_by_id(signal_id: str) -> dict[str, Any]:
+        doc = storage.find_signal(signal_id)
+        if doc is None:
+            raise ApiError(404, "NOT_FOUND", f"Signal '{signal_id}' was not found.")
+        return doc
+
+    # ------------------------------------------------------------------- engine
+    @app.post("/api/v1/engine/recompute", tags=["engine"])
+    def engine_recompute() -> dict[str, Any]:
+        return engine.compute_once(trigger="recompute")
+
+    @app.post("/api/v1/engine/start", tags=["engine"])
+    def engine_start() -> dict[str, Any]:
+        changed = engine.start()
+        return {"running": engine.is_running, "changed": changed}
+
+    @app.post("/api/v1/engine/stop", tags=["engine"])
+    def engine_stop() -> dict[str, Any]:
+        changed = engine.stop()
+        return {"running": engine.is_running, "changed": changed}
+
+    @app.post("/api/v1/engine/shutdown", tags=["engine"])
+    def engine_shutdown() -> dict[str, Any]:
+        engine.stop()
+        callback = app.state.shutdown_callback
+        if callback is not None:
+            callback()
+        return {"shutting_down": True}
+
+    # ----------------------------------------------------------------- settings
+    @app.get("/api/v1/settings", tags=["settings"])
+    def get_settings() -> dict[str, Any]:
+        return {
+            "settings": store.raw_settings(),
+            "read_only_fields": ["general.host", "general.port", "schema_version"],
+        }
+
+    @app.put("/api/v1/settings", tags=["settings"])
+    async def put_settings(request: Request) -> dict[str, Any]:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise ApiError(400, "INVALID_JSON", "Request body must be valid JSON.") from exc
+        updated, diff = store.update_settings(payload)
+        return {"settings": updated.model_dump(mode="json"), "diff": diff}
+
+    @app.get("/api/v1/templates", tags=["settings"])
+    def get_templates() -> dict[str, Any]:
+        summary, active = store.templates_summary()
+        return {"active": active, "templates": summary}
+
+    # --------------------------------------------------------------------- logs
+    @app.get("/api/v1/logs", tags=["logs"])
+    def get_logs(
+        limit: int = Query(default=500, ge=1, le=2000),
+        level: str | None = Query(default=None, max_length=8),
+        type_filter: str | None = Query(default=None, alias="type", max_length=40),
+        q: str | None = Query(default=None, max_length=120),
+    ) -> dict[str, Any]:
+        if level is not None and level not in _LEVELS:
+            raise ApiError(
+                422,
+                "VALIDATION_ERROR",
+                "Invalid log level filter.",
+                {"level": "must be one of DEBUG, INFO, WARN, ERROR"},
+            )
+        events = bus.history(limit=limit, level=level, event_type=type_filter, query=q)
+        return {"events": events, "count": len(events)}
+
+    @app.get("/events", tags=["logs"])
+    async def events_stream(request: Request) -> StreamingResponse:
+        async def generator():
+            sub_id, queue = bus.subscribe()
+            try:
+                yield ": connected\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        yield ": keep-alive\n\n"
+                        continue
+                    yield _sse_format(event)
+            except asyncio.CancelledError:
+                raise
+            finally:
+                bus.unsubscribe(sub_id)
+
+        return StreamingResponse(
+            generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # ----------------------------------------------------------------------- EA
+    @app.post("/api/v1/ea/handshake", tags=["ea"])
+    def ea_handshake(payload: EaHandshakeRequest) -> dict[str, Any]:
+        body = payload.model_dump(exclude_none=True)
+        result = ea.handshake(body, now=clock())
+        return {
+            "accepted": True,
+            "engine_version": ENGINE_VERSION,
+            "schema_version": SCHEMA_VERSION,
+            **result,
+        }
+
+    @app.post("/api/v1/ea/heartbeat", tags=["ea"])
+    def ea_heartbeat(payload: EaHeartbeatRequest) -> dict[str, Any]:
+        result = ea.heartbeat(payload.model_dump(exclude_none=True), now=clock())
+        return {
+            "ok": True,
+            "online": result["online"],
+            "server_utc": format_utc(clock()),
+            "request_snapshot": store.settings.ea.request_snapshot,
+        }
+
+    @app.post("/api/v1/ea/snapshot", tags=["ea"])
+    def ea_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+        validate_document("ea_snapshot", payload)
+        now = clock()
+        stored = storage.write_snapshot(payload, now=now)
+        ea.snapshot(payload, now=now)
+        current = store.settings
+        return {
+            "ok": True,
+            "received_utc": format_utc(now),
+            "snapshot_id": stored["snapshot_id"],
+            "active_symbol": current.symbol.symbol,
+            "active_timeframe": current.symbol.timeframe,
+        }
+
+    @app.post("/api/v1/ea/signal-ack", tags=["ea"])
+    def ea_signal_ack(payload: EaSignalAckRequest) -> dict[str, Any]:
+        now = clock()
+        doc = payload.model_dump(exclude_none=True)
+        doc["received_utc"] = format_utc(now)
+        storage.write_ack(doc)
+        ea.ack(doc, now=now)
+        return {"ok": True}
+
+    @app.get("/api/v1/ea/config", tags=["ea"])
+    def ea_config() -> dict[str, Any]:
+        indicators = store.ea_indicators()
+        current = store.settings
+        return {
+            "schema_version": indicators.schema_version,
+            "indicators": indicators.indicators,
+            "heartbeat_seconds": current.ea.heartbeat_seconds,
+            "snapshot_interval_seconds": current.ea.snapshot_interval_seconds,
+        }
+
+    # -------------------------------------------------------------------- WebUI
+    static_dir = Path(webui_dir) if webui_dir is not None else REPO_ROOT / "webui"
+    if static_dir.is_dir():
+
+        @app.get("/", include_in_schema=False)
+        def index() -> FileResponse:
+            return FileResponse(
+                static_dir / "index.html",
+                media_type="text/html; charset=utf-8",
+                headers={"Cache-Control": "no-cache"},
+            )
+
+        app.mount("/", StaticFiles(directory=static_dir, html=True), name="webui")
+
+    return app
+
+
+def __getattr__(name: str) -> Any:
+    if name == "app":
+        global app
+        app = create_app()
+        return app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

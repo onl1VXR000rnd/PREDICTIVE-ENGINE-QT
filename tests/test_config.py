@@ -1,0 +1,129 @@
+"""Validasi settings, template registry, dan update atomik."""
+
+from __future__ import annotations
+
+import copy
+import json
+
+import pytest
+import yaml
+
+from core.config import ConfigError, ConfigStore, REPO_ROOT, SettingsValidationError, flatten_diff
+
+
+def _raw(store: ConfigStore) -> dict:
+    return store.raw_settings()
+
+
+def test_default_config_loads_with_valid_template(store):
+    settings = store.settings
+    assert settings.schema_version == "1.0.0"
+    assert settings.symbol.symbol == "XAUUSD"
+    assert settings.symbol.timeframe == "M15"
+    assert settings.strategy.template == "vol_regime_only"
+    summary, active = store.templates_summary()
+    assert active == "vol_regime_only"
+    entry = next(e for e in summary if e["id"] == "vol_regime_only")
+    assert entry["valid"] is True
+    assert entry["baseline_type"] == "vol_regime_only"
+
+
+def test_update_valid_settings_returns_diff_and_writes_atomically(store, config_dir):
+    payload = _raw(store)
+    payload["risk"]["risk_pct"] = 0.75
+    settings, diff = store.update_settings(payload)
+    assert settings.risk.risk_pct == 0.75
+    assert {"path": "risk.risk_pct", "old": 0.5, "new": 0.75} in diff
+
+    on_disk = yaml.safe_load((config_dir / "settings.yaml").read_text(encoding="utf-8"))
+    assert on_disk["risk"]["risk_pct"] == 0.75
+    leftovers = [p.name for p in config_dir.iterdir() if p.name.endswith(".tmp")]
+    assert leftovers == []
+
+    reloaded = ConfigStore(config_dir)
+    assert reloaded.settings.risk.risk_pct == 0.75
+
+
+@pytest.mark.parametrize(
+    "mutate,expected_field",
+    [
+        (lambda p: p["risk"].__setitem__("risk_pct", 999), "risk.risk_pct"),
+        (lambda p: p["decision"].update(theta_dir=0.7, theta_margin=0.5), "decision.theta_margin"),
+        (lambda p: p["symbol"].update(bars_required=60000, backfill_bars=1000), "symbol.bars_required"),
+        (lambda p: p["ea"].update(heartbeat_seconds=10, timeout_seconds=15), "ea.timeout_seconds"),
+        (lambda p: p["risk"].update(vol_min_ratio=2.0, vol_max_ratio=1.0), "risk.vol_max_ratio"),
+        (lambda p: p.update(strategy={"template": "does_not_exist"}), "strategy.template"),
+    ],
+)
+def test_invalid_updates_are_rejected_with_field_names(store, mutate, expected_field):
+    before = (store.config_dir / "settings.yaml").read_text(encoding="utf-8")
+    payload = _raw(store)
+    mutate(payload)
+    with pytest.raises(SettingsValidationError) as exc:
+        store.update_settings(payload)
+    assert expected_field in exc.value.fields, exc.value.fields
+    after = (store.config_dir / "settings.yaml").read_text(encoding="utf-8")
+    assert before == after
+
+
+def test_host_and_port_are_read_only(store):
+    payload = _raw(store)
+    payload["general"]["port"] = 8123
+    with pytest.raises(SettingsValidationError) as exc:
+        store.update_settings(payload)
+    assert "general.port" in exc.value.fields
+
+    payload = _raw(store)
+    payload["general"]["host"] = "0.0.0.0"
+    with pytest.raises(SettingsValidationError) as exc:
+        store.update_settings(payload)
+    assert "general.host" in exc.value.fields
+
+
+def test_non_dict_payload_is_rejected(store):
+    with pytest.raises(SettingsValidationError):
+        store.update_settings(["not", "a", "dict"])
+
+
+def test_template_registry_rejects_id_filename_mismatch(tmp_path):
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    src = (REPO_ROOT / "config" / "templates" / "vol_regime_only.json").read_text(encoding="utf-8")
+    (templates / "vol_regime_only.json").write_text(src, encoding="utf-8")
+    bad = json.loads(src)
+    bad["id"] = "other_id"
+    (templates / "mismatch.json").write_text(json.dumps(bad), encoding="utf-8")
+    (tmp_path / "settings.yaml").write_text((REPO_ROOT / "config" / "settings.yaml").read_text(encoding="utf-8"),
+                                            encoding="utf-8")
+    store = ConfigStore(tmp_path)
+    summary, _ = store.templates_summary()
+    by_file = {e["file"]: e for e in summary}
+    assert by_file["vol_regime_only.json"]["valid"] is True
+    assert by_file["mismatch.json"]["valid"] is False
+    assert "mismatch" in (by_file["mismatch.json"]["error"] or "")
+
+
+def test_missing_config_dir_raises_config_error(tmp_path):
+    with pytest.raises(ConfigError):
+        ConfigStore(tmp_path / "nothing_here")
+
+
+def test_catalog_files_are_valid(config_dir):
+    store = ConfigStore(config_dir)
+    sessions = store.sessions_default()
+    assert sessions.timezone == "UTC"
+    days = {w.day for w in sessions.sessions}
+    assert days == {0, 1, 2, 3, 4, 5}  # Minggu 21:00 UTC s.d. Jumat 21:00 UTC, Sabtu tutup
+    assert 6 not in days
+    assert sessions.source == "fallback_default"
+    indicators = store.ea_indicators()
+    assert indicators.schema_version == "1.0.0"
+
+
+def test_flatten_diff_nested():
+    old = {"a": {"b": 1, "c": 2}, "list": [1, 2]}
+    new = {"a": {"b": 1, "c": 3}, "list": [1, 2]}
+    assert flatten_diff(old, new) == [{"path": "a.c", "old": 2, "new": 3}]
+    new2 = copy.deepcopy(old)
+    new2["list"] = [1, 3]
+    assert flatten_diff(old, new2) == [{"path": "list", "old": [1, 2], "new": [1, 3]}]

@@ -1,0 +1,1752 @@
+/* PREDICTIVE ENGINE - WebUI controller (Phase 0: Foundation & Contracts).
+   Vanilla JavaScript, no build step. All API paths are relative so the UI also
+   works behind a local reverse proxy. */
+'use strict';
+
+(function () {
+  // --------------------------------------------------------------- utilities
+  const $ = (id) => document.getElementById(id);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+
+  function escapeHtml(value) {
+    return String(value === null || value === undefined ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function fmtNum(value, digits) {
+    if (value === null || value === undefined || Number.isNaN(Number(value))) return 'n/a';
+    return Number(value).toFixed(digits === undefined ? 2 : digits);
+  }
+
+  function fmtPct(value, digits) {
+    if (value === null || value === undefined || Number.isNaN(Number(value))) return 'n/a';
+    return (Number(value) * 100).toFixed(digits === undefined ? 1 : digits) + '%';
+  }
+
+  function shortTime(iso) {
+    if (!iso) return '-';
+    const s = String(iso);
+    return s.length >= 19 ? s.slice(11, 19) : s;
+  }
+
+  function fmtUptime(seconds) {
+    const s = Math.max(0, Math.floor(Number(seconds) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    return (h > 0 ? h + 'h ' : '') + (h > 0 || m > 0 ? m + 'm ' : '') + sec + 's';
+  }
+
+  function fmtOffset(minutes) {
+    const n = Number(minutes) || 0;
+    const sign = n < 0 ? '-' : '+';
+    const abs = Math.abs(n);
+    return sign + String(Math.floor(abs / 60)).padStart(2, '0') + ':' + String(abs % 60).padStart(2, '0');
+  }
+
+  const ACTION_CLASS = {
+    BUY: 'up', SELL: 'down', HOLD: 'neutral',
+    WAIT_THROTTLE: 'warn', MARKET_CLOSED: 'info', INSUFFICIENT_DATA: 'error',
+  };
+  const STATUS_CLASS = {
+    OK: 'ok', WAIT_THROTTLE: 'warn', MARKET_CLOSED: 'info', INSUFFICIENT_DATA: 'error',
+  };
+  const GATE_CLASS = { LONG: 'long', SHORT: 'short', WAIT: 'neutral' };
+  const DIR_CLASS = { UP: 'up', DOWN: 'down', UNCERTAIN: 'neutral' };
+  const TREND_CLASS = { BULLISH: 'up', BEARISH: 'down', NEUTRAL: 'neutral' };
+
+  function badge(text, cls) {
+    return '<span class="badge ' + escapeHtml(cls || 'neutral') + '">' + escapeHtml(text) + '</span>';
+  }
+
+  function kvRows(rows) {
+    return '<dl class="kv">' + rows.map((r) =>
+      '<dt>' + escapeHtml(r[0]) + '</dt><dd>' + (r[2] === true ? r[1] : escapeHtml(r[1])) + '</dd>'
+    ).join('') + '</dl>';
+  }
+
+  function skeleton(rows, cls) {
+    let html = '<div class="skeleton-stack">';
+    for (let i = 0; i < rows; i += 1) {
+      html += '<div class="skeleton ' + (cls || '') + '"></div>';
+    }
+    return html + '</div>';
+  }
+
+  function stateBox(title, message, actionsHtml) {
+    return '<div class="state"><div class="state-title">' + escapeHtml(title) + '</div>' +
+      '<div>' + escapeHtml(message) + '</div>' +
+      (actionsHtml ? '<div class="state-actions">' + actionsHtml + '</div>' : '') + '</div>';
+  }
+
+  function plannedNote(title, message) {
+    return '<div class="planned-note"><strong>' + escapeHtml(title) + '</strong><span>' + escapeHtml(message) + '</span></div>';
+  }
+
+  function banner(kind, text, action, label) {
+    const icon = kind === 'error' ? 'i-alert' : (kind === 'ok' ? 'i-check' : 'i-info');
+    return '<div class="banner ' + kind + '" role="status"><svg class="icon" aria-hidden="true"><use href="vendor/icons/sprite.svg#' + icon + '"></use></svg>' +
+      '<span class="banner-text">' + escapeHtml(text) + '</span>' +
+      (action ? '<button class="btn btn-sm" type="button" data-action="' + escapeHtml(action) + '">' + escapeHtml(label || 'Retry') + '</button>' : '') + '</div>';
+  }
+
+  function errorText(err) {
+    if (!err) return 'Unknown error';
+    return (err.code ? err.code + ': ' : '') + (err.message || 'Request failed');
+  }
+
+  // ------------------------------------------------------------------ state
+  const state = {
+    activeTab: 'overview',
+    status: null,
+    statusError: null,
+    statusLoading: false,
+    settings: null,
+    settingsError: null,
+    settingsLoading: false,
+    templates: null,
+    templatesError: null,
+    templatesLoading: false,
+    signal: null,
+    signalError: null,
+    signalLoading: false,
+    overviewLoaded: false,
+    overviewBusy: false,
+    recentSignals: [],
+    recentError: null,
+    signals: { items: [], total: 0, limit: 50, offset: 0, loading: false, error: null, loaded: false },
+    filters: { symbol: '', timeframe: '', status: '', action_label: '', template_id: '' },
+    selectedSignalId: null,
+    selectedSignal: null,
+    detailTab: 'decision',
+    detailLoading: false,
+    detailError: null,
+    settingsSection: 'general',
+    brokerLoaded: false,
+    events: [],
+    eventsPaused: false,
+    logBuffer: [],
+    sse: null,
+    sseConnected: false,
+    sseRetryTimer: null,
+    logInitial: { loading: false, error: null, loaded: false },
+  };
+
+  // ------------------------------------------------------------------ API
+  async function api(path, options) {
+    const opts = options || {};
+    const init = { method: opts.method || 'GET', cache: 'no-store', headers: {} };
+    if (opts.body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
+    }
+    let res;
+    try {
+      res = await fetch(path, init);
+    } catch (err) {
+      return {
+        ok: false, status: 0, data: null,
+        error: { code: 'NETWORK_ERROR', message: 'Cannot reach the engine API. Is the server running?' },
+      };
+    }
+    const text = await res.text();
+    let data = null;
+    let parseError = false;
+    if (text) {
+      try { data = JSON.parse(text); } catch (err) { parseError = true; }
+    }
+    if (res.ok) return { ok: true, status: res.status, data: data };
+    let err = data && data.error ? data.error : null;
+    if (!err) {
+      err = {
+        code: 'HTTP_' + res.status,
+        message: parseError ? 'Server returned a non-JSON response (HTTP ' + res.status + ').'
+          : 'Request failed with HTTP ' + res.status + '.',
+      };
+    }
+    return { ok: false, status: res.status, data: data, error: err };
+  }
+
+  // ---------------------------------------------------------------- toast / modal
+  function showToast(message, kind) {
+    const stack = $('toasts');
+    if (!stack) return;
+    const el = document.createElement('div');
+    el.className = 'toast ' + (kind || '');
+    el.setAttribute('role', 'status');
+    el.textContent = message;
+    stack.appendChild(el);
+    setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 4500);
+  }
+
+  function openModal(opts) {
+    $('modal-title').textContent = opts.title || '';
+    $('modal-body').innerHTML = opts.bodyHtml || '';
+    const foot = $('modal-foot');
+    foot.innerHTML = '';
+    (opts.actions || []).forEach((act) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn' + (act.kind === 'danger' ? ' btn-danger' : '');
+      btn.textContent = act.label;
+      btn.addEventListener('click', () => {
+        if (act.onClick) act.onClick();
+        if (act.close !== false) closeModal();
+      });
+      foot.appendChild(btn);
+    });
+    $('modal').hidden = false;
+  }
+
+  function closeModal() {
+    const modal = $('modal');
+    if (modal) modal.hidden = true;
+  }
+
+  // ------------------------------------------------------------- chrome / status
+  function setChip(id, text, stateName) {
+    const chip = $(id);
+    if (!chip) return;
+    chip.dataset.state = stateName;
+    const led = chip.querySelector('.led');
+    if (led) led.className = 'led ' + stateName;
+    const txt = chip.querySelector('[data-chip-text]');
+    if (txt) txt.textContent = text;
+  }
+
+  function applyChrome() {
+    const st = state.status;
+    if (!st) {
+      setChip('chip-engine', 'UNKNOWN', 'neutral');
+      setChip('chip-ea', 'UNKNOWN', 'neutral');
+      setChip('chip-feed', '-', 'neutral');
+      $('sb-status').textContent = state.statusError ? 'API unreachable' : 'No data';
+      $('sb-status-led').className = 'led ' + (state.statusError ? 'error' : 'neutral');
+      return;
+    }
+    const running = !!(st.engine && st.engine.running);
+    setChip('chip-engine', running ? 'RUNNING' : 'STOPPED', running ? 'ok' : 'warn');
+    const eaOnline = !!(st.ea && st.ea.online);
+    setChip('chip-ea', eaOnline ? 'ONLINE' : 'OFFLINE', eaOnline ? 'ok' : 'neutral');
+    const feedName = (st.active && st.active.feed) ? String(st.active.feed).toUpperCase() : '-';
+    const feedIsFixture = feedName.indexOf('FIXTURE') >= 0;
+    setChip('chip-feed', feedName, feedIsFixture ? 'info' : 'ok');
+
+    const btnStart = $('btn-start');
+    const btnStop = $('btn-stop');
+    if (btnStart) btnStart.disabled = running;
+    if (btnStop) btnStop.disabled = !running;
+
+    const sigStatus = st.status;
+    const sbLed = $('sb-status-led');
+    if (sigStatus) {
+      $('sb-status').textContent = sigStatus;
+      sbLed.className = 'led ' + (STATUS_CLASS[sigStatus] || 'neutral');
+    } else {
+      $('sb-status').textContent = eaOnline ? 'NO SIGNAL YET' : 'WAITING FOR EA';
+      sbLed.className = 'led ' + (eaOnline ? 'info' : 'neutral');
+    }
+
+    const active = st.active || {};
+    $('sb-context').textContent = active.symbol
+      ? active.symbol + ' (' + (active.broker_symbol || active.symbol) + ') \u00b7 ' + active.timeframe + ' \u00b7 ' + active.template_id
+      : '-';
+    const bar = st.signal && st.signal.as_of_bar_close_utc ? shortTime(st.signal.as_of_bar_close_utc) + ' UTC' : '-';
+    $('sb-bar').textContent = bar;
+    const eaAge = st.ea && st.ea.last_activity_age_seconds !== null && st.ea.last_activity_age_seconds !== undefined
+      ? fmtNum(st.ea.last_activity_age_seconds, 1) + 's ago' : 'never';
+    $('sb-ea').textContent = eaOnline ? 'EA ONLINE (' + eaAge + ')' : 'EA OFFLINE';
+    $('sb-feed').textContent = 'FEED ' + feedName;
+    const ver = (st.service && st.service.version) || '-';
+    const phase = (st.service && st.service.phase !== undefined) ? st.service.phase : 0;
+    $('phase-badge').textContent = 'PHASE ' + phase;
+    $('sb-version').textContent = 'v' + ver + ' / Phase ' + phase;
+  }
+
+  function updateClock() {
+    const iso = new Date().toISOString();
+    $('sb-clock').textContent = iso.slice(11, 19) + ' UTC';
+  }
+
+  async function loadStatus() {
+    if (state.statusLoading) return { ok: false, status: 0, error: { code: 'BUSY', message: 'Status request already in flight.' } };
+    state.statusLoading = true;
+    const res = await api('api/v1/status');
+    state.statusLoading = false;
+    if (res.ok) {
+      state.status = res.data;
+      state.statusError = null;
+    } else {
+      state.statusError = res.error;
+    }
+    applyChrome();
+    updateClock();
+
+    if (state.activeTab === 'overview' && state.overviewLoaded && !state.overviewBusy) {
+      const sig = state.status && state.status.signal;
+      const currentId = state.signal ? state.signal.id : null;
+      if (sig && sig.id !== currentId) {
+        loadSignal().then(() => { if (state.activeTab === 'overview') renderOverview(); });
+      } else if (!sig && state.signal) {
+        state.signal = null;
+        renderOverview();
+      } else {
+        renderQuality();
+        renderMarket();
+      }
+    }
+    if (state.activeTab === 'broker' && state.brokerLoaded) renderBroker();
+    return res;
+  }
+
+  function syncTitlebar() {
+    const st = state.settings;
+    const status = state.status;
+    const active = status && status.active ? status.active : {};
+    const symbolSel = $('ctx-symbol');
+    const tfSel = $('ctx-timeframe');
+    const tplSel = $('ctx-template');
+    if (!symbolSel || !tfSel || !tplSel) return;
+
+    if (state.settings) {
+      symbolSel.disabled = false;
+      tfSel.disabled = false;
+    }
+    if (state.templates) tplSel.disabled = false;
+
+    const curSymbol = (st && st.symbol && st.symbol.symbol) || active.symbol || 'XAUUSD';
+    const curTf = (st && st.symbol && st.symbol.timeframe) || active.timeframe || 'M15';
+    const curTpl = (st && st.strategy && st.strategy.template) || active.template_id || '';
+
+    const symbols = ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'NZDUSD'];
+    if (symbols.indexOf(curSymbol) < 0) symbols.push(curSymbol);
+    if (symbolSel.dataset.populated !== '1') {
+      symbolSel.innerHTML = symbols.map((s) => '<option value="' + escapeHtml(s) + '">' + escapeHtml(s) + '</option>').join('');
+      symbolSel.dataset.populated = '1';
+    }
+    symbolSel.value = curSymbol;
+    tfSel.value = curTf;
+
+    const tpls = state.templates || [];
+    const validTpls = tpls.filter((t) => t.valid);
+    let tplHtml = '';
+    validTpls.forEach((t) => {
+      tplHtml += '<option value="' + escapeHtml(t.id) + '">' + escapeHtml(t.id + ' v' + t.version + ' (' + t.status + ')') + '</option>';
+    });
+    if (curTpl && !validTpls.some((t) => t.id === curTpl)) {
+      tplHtml += '<option value="' + escapeHtml(curTpl) + '">' + escapeHtml(curTpl) + ' (not loaded)</option>';
+    }
+    if (!tplHtml) tplHtml = '<option value="">No template</option>';
+    tplSel.innerHTML = tplHtml;
+    tplSel.value = curTpl;
+  }
+
+  async function applyContextChange(mutator, label) {
+    if (!state.settings) {
+      showToast('Settings are not loaded yet.', 'warn');
+      syncTitlebar();
+      return;
+    }
+    const next = JSON.parse(JSON.stringify(state.settings));
+    mutator(next);
+    const res = await api('api/v1/settings', { method: 'PUT', body: next });
+    if (!res.ok) {
+      showToast('Update failed: ' + errorText(res.error), 'error');
+      syncTitlebar();
+      return;
+    }
+    state.settings = res.data.settings;
+    syncTitlebar();
+    showToast('Active context updated (' + label + '). Press Recompute to evaluate the new context.', 'ok');
+    await loadStatus();
+    if (state.activeTab === 'overview') {
+      state.signal = null;
+      await refreshOverview();
+    } else if (state.activeTab === 'settings') {
+      renderSettings();
+    } else if (state.activeTab === 'signals') {
+      state.signals.offset = 0;
+      await loadSignals();
+    }
+  }
+
+  // ------------------------------------------------------------- signal data
+  async function loadSignal() {
+    state.signalLoading = true;
+    const res = await api('api/v1/signal');
+    state.signalLoading = false;
+    if (res.ok) {
+      state.signal = res.data;
+      state.signalError = null;
+    } else if (res.status === 404 && res.error && res.error.code === 'NO_SIGNAL') {
+      state.signal = null;
+      state.signalError = null;
+    } else {
+      state.signalError = res.error;
+    }
+    return res;
+  }
+
+  async function loadRecentSignals() {
+    const res = await api('api/v1/signals?limit=8');
+    if (res.ok) {
+      state.recentSignals = res.data.items || [];
+      state.recentError = null;
+    } else {
+      state.recentError = res.error;
+    }
+    return res;
+  }
+
+  async function refreshOverview() {
+    state.overviewLoaded = true;
+    state.overviewBusy = true;
+    if (!state.signal) renderDecision();
+    if (!state.signal && !state.recentSignals.length) $('ov-recent').innerHTML = skeleton(5);
+    await loadStatus();
+    await loadSignal();
+    await loadRecentSignals();
+    state.overviewBusy = false;
+    renderOverview();
+  }
+
+  function renderOverview() {
+    renderDecision();
+    renderChartNote();
+    renderMarket();
+    renderQuality();
+    renderRecent();
+    renderOverviewEvents();
+    const active = (state.status && state.status.active) || {};
+    $('ov-template').textContent = active.template_id
+      ? active.template_id + ' v' + (active.template_version || '?') + ' / ' + (active.timeframe || '')
+      : '-';
+  }
+
+  function renderChartNote() {
+    const el = $('ov-chart');
+    if (!el) return;
+    const active = (state.status && state.status.active) || {};
+    const meta = el.closest('.panel') ? el.closest('.panel').querySelector('.panel-meta') : null;
+    if (meta && active.timeframe) meta.textContent = active.timeframe;
+    el.innerHTML = plannedNote(
+      'Price chart arrives in Phase 1',
+      'Phase 0 runs on the deterministic FixtureFeed; candlestick rendering and the MT5 feed land in Phase 1.'
+    );
+  }
+
+  function animateFills(root) {
+    const fills = $$('.prob-fill[data-width]', root || document);
+    const apply = () => fills.forEach((el) => { el.style.width = el.dataset.width + '%'; });
+    if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(apply);
+    else setTimeout(apply, 0);
+  }
+
+  function renderDecision() {
+    const el = $('ov-decision');
+    if (!el) return;
+    const res = state.signal;
+    if (state.signalError) {
+      el.innerHTML = banner('error', 'Signal request failed: ' + errorText(state.signalError), 'overview-retry');
+      return;
+    }
+    if (!res) {
+      if (state.signalLoading || !state.overviewLoaded) {
+        el.innerHTML = skeleton(1, 'sk-gauge') + skeleton(3);
+        return;
+      }
+      const active = (state.status && state.status.active) || {};
+      el.innerHTML = stateBox(
+        'No signal yet',
+        'The engine waits for the next ' + (active.timeframe || 'M15') + ' bar close, or press Recompute to evaluate the latest closed bar.',
+        '<button class="btn" type="button" data-action="recompute">Recompute</button>'
+      );
+      return;
+    }
+    const sig = res;
+    const prob = sig.probability || {};
+    const thetaDir = (state.settings && state.settings.decision && state.settings.decision.theta_dir) || 0.55;
+    const thetaPct = Math.max(0, Math.min(100, thetaDir * 100));
+    const actCls = ACTION_CLASS[sig.action_label] || 'neutral';
+    const pUp = Number(prob.up) || 0;
+    const pDn = Number(prob.down) || 0;
+    const pNe = Number(prob.neutral) || 0;
+
+    function probRow(label, value, cls, threshold) {
+      return '<div class="prob-row"><span>' + label + '</span>' +
+        '<div class="prob-track"><div class="prob-fill ' + cls + '" data-width="' + (value * 100).toFixed(1) + '"></div>' +
+        (threshold ? '<span class="prob-threshold" style="left:' + thetaPct.toFixed(1) + '%" title="theta_dir = ' + thetaDir + '"></span>' : '') +
+        '</div><span class="prob-value">' + fmtPct(value) + '</span></div>';
+    }
+
+    const preset = sig.preset || {};
+    let html = '';
+    html += '<div class="gauge-label">ACTION LABEL</div>';
+    html += '<div class="gauge-action ' + actCls + '">' + escapeHtml(sig.action_label) + '</div>';
+    html += '<div class="gauge-sub">' +
+      badge('GATE ' + sig.gate, GATE_CLASS[sig.gate]) +
+      badge('DIR ' + sig.direction, DIR_CLASS[sig.direction]) +
+      badge('TREND ' + sig.trend_regime, TREND_CLASS[sig.trend_regime]) +
+      badge('STATUS ' + sig.status, STATUS_CLASS[sig.status]) + '</div>';
+    html += '<div class="prob-bars">' +
+      probRow('UP', pUp, 'up', true) +
+      probRow('DOWN', pDn, 'down', true) +
+      probRow('NEUT', pNe, 'neutral', false) + '</div>';
+
+    const evNet = sig.ev_net ? fmtNum(sig.ev_net.pips, 2) + ' pips (cost ' + fmtNum(sig.ev_net.cost_pips, 2) + ')' : 'n/a (Phase 0 stub)';
+    const expMove = sig.expected_move ? fmtNum(sig.expected_move.pips, 2) + ' pips' : 'n/a';
+    const rows = [
+      ['Status', sig.status],
+      ['Confidence', fmtPct(sig.confidence)],
+      ['EV net', evNet],
+      ['P(TP before SL)', sig.p_tp_before_sl === null || sig.p_tp_before_sl === undefined ? 'n/a' : fmtPct(sig.p_tp_before_sl)],
+      ['Expected move', expMove],
+      ['Model', (preset.model_id || '-') + '@' + (preset.model_version || '-') + ' / ' + (preset.template_id || '-') + '@' + (preset.template_version || '-')],
+      ['Bar close', sig.as_of_bar_close_utc || '-'],
+      ['Expires', sig.expires_at_utc || '-'],
+      ['Generated', sig.generated_utc || '-'],
+      ['Data hash', sig.data_hash ? sig.data_hash.slice(0, 23) + '...' : '-'],
+    ];
+    html += kvRows(rows);
+
+    if (sig.status !== 'OK' && Array.isArray(sig.status_reasons) && sig.status_reasons.length) {
+      html += '<ul class="status-reasons">' + sig.status_reasons.map((r) => '<li>' + escapeHtml(r) + '</li>').join('') + '</ul>';
+    }
+    if (Array.isArray(sig.reasons) && sig.reasons.length) {
+      html += '<p class="block-title" style="margin-top:var(--sp-3)">Reasons</p><ul class="reasons-list">' +
+        sig.reasons.map((r) => '<li>' + escapeHtml(r) + '</li>').join('') + '</ul>';
+    }
+    el.innerHTML = html;
+    animateFills(el);
+  }
+
+  function renderMarket() {
+    const el = $('ov-market');
+    if (!el) return;
+    const st = state.status;
+    if (!st) {
+      el.innerHTML = state.statusError ? banner('error', 'Status request failed: ' + errorText(state.statusError), 'overview-retry') : skeleton(4);
+      return;
+    }
+    const market = st.market;
+    let html = '';
+    if (market) {
+      html += kvRows([
+        ['Market', market.open ? 'OPEN' : 'CLOSED'],
+        ['Sessions source', market.sessions_source],
+        ['Broker GMT offset', fmtOffset(market.gmt_offset_minutes)],
+        ['Session windows', String(market.windows)],
+      ]);
+    }
+    html += '<div style="margin-top:var(--sp-3)">' + plannedNote(
+      'Market state arrives in Phase 2',
+      'Volatility forecast (GJR-GARCH), regime probabilities (HMM) and Kalman trend land in Phase 2.'
+    ) + '</div>';
+    el.innerHTML = html;
+  }
+
+  function renderQuality() {
+    const el = $('ov-quality');
+    const meta = $('ov-quality-meta');
+    const st = state.status;
+    if (!el) return;
+    const dq = (st && st.data_quality) || (state.signal && state.signal.data_quality) || null;
+    const lastCycle = st && st.engine && st.engine.last_cycle_utc ? shortTime(st.engine.last_cycle_utc) + ' UTC' : '-';
+    if (meta) meta.textContent = dq ? 'Cycle ' + lastCycle : '-';
+    const errorBanner = state.statusError && st
+      ? banner('warn', 'Status refresh failed; showing last known state (' + errorText(state.statusError) + ').', 'overview-retry') : '';
+    if (!dq) {
+      if (!st && state.statusError) {
+        el.innerHTML = banner('error', 'Status request failed: ' + errorText(state.statusError), 'overview-retry');
+        return;
+      }
+      if (!st) {
+        el.innerHTML = skeleton(4);
+        return;
+      }
+      el.innerHTML = stateBox('No gate evaluation yet', 'Press Recompute on the toolbar to run the first status-gate evaluation.');
+      return;
+    }
+    el.innerHTML = errorBanner + gateListHtml(dq, st && st.status);
+  }
+
+  function gateListHtml(dq, sigStatus) {
+    const spreadLimit = state.settings && state.settings.risk ? state.settings.risk.spread_max_pips : null;
+    const items = [
+      ['Fresh', dq.fresh ? 'YES' : 'NO', dq.fresh ? 'ok' : 'bad'],
+      ['Bars', dq.bars_available + ' / ' + dq.bars_required, dq.bars_available >= dq.bars_required ? 'ok' : 'bad'],
+      ['Spread', fmtNum(dq.spread_pips, 2) + ' pips' + (spreadLimit !== null ? ' / max ' + fmtNum(spreadLimit, 2) : ''),
+        dq.spread_ok ? 'ok' : 'warn'],
+      ['EA', dq.ea_online ? 'ONLINE' : 'OFFLINE', dq.ea_online ? 'ok' : 'bad'],
+      ['Age', fmtNum(dq.age_seconds, 1) + ' s', 'ok'],
+    ];
+    if (Array.isArray(dq.missing) && dq.missing.length) {
+      items.push(['Missing', dq.missing.join(', '), 'bad']);
+    }
+    if (sigStatus) {
+      items.push(['Status', sigStatus, STATUS_CLASS[sigStatus] === 'ok' ? 'ok' : (STATUS_CLASS[sigStatus] === 'info' ? 'warn' : 'bad')]);
+    }
+    return '<div class="gate-list">' + items.map((it) =>
+      '<div class="gate-item ' + it[2] + '"><span class="gate-key">' + escapeHtml(it[0]) + '</span>' +
+      '<span class="gate-val">' + escapeHtml(it[1]) + '</span></div>'
+    ).join('') + '</div>';
+  }
+
+  function renderRecent() {
+    const el = $('ov-recent');
+    const meta = $('ov-recent-meta');
+    if (!el) return;
+    if (meta) meta.innerHTML = '<button class="btn btn-sm" type="button" data-tab-jump="signals">Open Signals</button>';
+    if (state.recentError) {
+      el.innerHTML = '<div style="padding:var(--sp-3)">' + banner('error', 'Recent signals failed: ' + errorText(state.recentError), 'overview-retry') + '</div>';
+      return;
+    }
+    if (!state.overviewLoaded) {
+      el.innerHTML = skeleton(5);
+      return;
+    }
+    const items = state.recentSignals || [];
+    if (!items.length) {
+      el.innerHTML = stateBox('No signals yet', 'Signals appear here after the first evaluation of a closed bar.');
+      return;
+    }
+    let html = '<table class="data-table"><thead><tr>' +
+      '<th>TIME (UTC)</th><th>ACTION</th><th>GATE</th><th>DIR</th><th class="num">P_UP</th><th class="num">P_DN</th>' +
+      '<th>STATUS</th><th>TEMPLATE</th></tr></thead><tbody>';
+    items.forEach((s) => {
+      html += '<tr data-signal-id="' + escapeHtml(s.id) + '" tabindex="0">' +
+        '<td>' + escapeHtml(shortTime(s.as_of_bar_close_utc)) + '</td>' +
+        '<td>' + badge(s.action_label, ACTION_CLASS[s.action_label]) + '</td>' +
+        '<td>' + badge(s.gate, GATE_CLASS[s.gate]) + '</td>' +
+        '<td>' + badge(s.direction, DIR_CLASS[s.direction]) + '</td>' +
+        '<td class="num">' + fmtNum(s.probability && s.probability.up, 2) + '</td>' +
+        '<td class="num">' + fmtNum(s.probability && s.probability.down, 2) + '</td>' +
+        '<td>' + escapeHtml(s.status) + '</td>' +
+        '<td>' + escapeHtml(s.template_id || '-') + '</td>' +
+        '</tr>';
+    });
+    html += '</tbody></table>';
+    el.innerHTML = html;
+  }
+
+  function renderOverviewEvents() {
+    const el = $('ov-events');
+    const meta = $('ov-events-meta');
+    if (!el) return;
+    if (meta) meta.innerHTML = '<button class="btn btn-sm" type="button" data-tab-jump="logs">Open Logs</button>';
+    const events = state.events.slice(-12).reverse();
+    if (!events.length) {
+      el.innerHTML = stateBox('No events yet', 'Engine events (start, signals, EA handshakes) stream here in real time.');
+      return;
+    }
+    el.innerHTML = events.map((ev) => {
+      const lvlCls = 'lvl-' + String(ev.level || 'info').toLowerCase();
+      return '<div class="event-mini" title="' + escapeHtml(ev.message) + '">' +
+        '<span class="ev-time">' + escapeHtml(shortTime(ev.ts)) + '</span>' +
+        '<span class="' + lvlCls + '">' + escapeHtml(ev.level) + '</span>' +
+        '<span class="ev-msg"><span class="ev-type">' + escapeHtml(ev.type) + '</span> ' + escapeHtml(ev.message) + '</span>' +
+        '</div>';
+    }).join('');
+  }
+
+  // ------------------------------------------------------------- Signals tab
+  function populateSignalFilters() {
+    const st = state.settings;
+    const active = (state.status && state.status.active) || {};
+    const symbolSel = $('sig-f-symbol');
+    if (symbolSel) {
+      const cur = symbolSel.value;
+      const symbols = ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'AUDUSD', 'USDCAD', 'USDCHF', 'NZDUSD'];
+      const actSym = (st && st.symbol && st.symbol.symbol) || active.symbol;
+      if (actSym && symbols.indexOf(actSym) < 0) symbols.unshift(actSym);
+      symbolSel.innerHTML = '<option value="">Symbol: all</option>' +
+        symbols.map((s) => '<option value="' + escapeHtml(s) + '">' + escapeHtml(s) + '</option>').join('');
+      symbolSel.value = cur;
+    }
+    const tplSel = $('sig-f-template');
+    if (tplSel) {
+      const cur = tplSel.value;
+      const items = state.templates || [];
+      tplSel.innerHTML = '<option value="">Template: all</option>' + items.map((t) =>
+        '<option value="' + escapeHtml(t.id) + '">' + escapeHtml(t.id + ' v' + t.version) + '</option>').join('');
+      tplSel.value = cur;
+    }
+  }
+
+  function readFilters() {
+    state.filters = {
+      symbol: $('sig-f-symbol') ? $('sig-f-symbol').value : '',
+      timeframe: $('sig-f-timeframe') ? $('sig-f-timeframe').value : '',
+      status: $('sig-f-status') ? $('sig-f-status').value : '',
+      action_label: $('sig-f-action') ? $('sig-f-action').value : '',
+      template_id: $('sig-f-template') ? $('sig-f-template').value : '',
+    };
+  }
+
+  async function loadSignals() {
+    populateSignalFilters();
+    const params = new URLSearchParams();
+    params.set('limit', String(state.signals.limit));
+    params.set('offset', String(state.signals.offset));
+    Object.keys(state.filters).forEach((k) => {
+      if (state.filters[k]) params.set(k, state.filters[k]);
+    });
+    state.signals.loading = true;
+    state.signals.error = null;
+    renderSignalsTable();
+    const res = await api('api/v1/signals?' + params.toString());
+    state.signals.loading = false;
+    state.signals.loaded = true;
+    if (res.ok) {
+      state.signals.items = res.data.items || [];
+      state.signals.total = res.data.total || 0;
+    } else {
+      state.signals.error = res.error;
+    }
+    renderSignalsTable();
+  }
+
+  function renderSignalsTable() {
+    const el = $('sig-table');
+    const pager = $('sig-pager');
+    const prev = $('sig-prev');
+    const next = $('sig-next');
+    if (!el) return;
+    const sg = state.signals;
+    const start = sg.total ? sg.offset + 1 : 0;
+    const end = sg.offset + sg.items.length;
+    if (pager) pager.textContent = sg.loaded ? start + '\u2013' + end + ' / ' + sg.total : '-';
+    if (prev) prev.disabled = sg.loading || sg.offset <= 0;
+    if (next) next.disabled = sg.loading || sg.offset + sg.limit >= sg.total;
+
+    if (sg.loading && !sg.loaded) {
+      el.innerHTML = '<div style="padding:var(--sp-3)">' + skeleton(8) + '</div>';
+      return;
+    }
+    if (sg.error) {
+      el.innerHTML = '<div style="padding:var(--sp-3)">' + banner('error', 'Signals request failed: ' + errorText(sg.error), 'signals-retry') + '</div>';
+      return;
+    }
+    if (!sg.items.length) {
+      el.innerHTML = stateBox('No signals found', 'No signals match the current filter. Clear the filters or press Recompute.',
+        '<button class="btn" type="button" data-action="signals-clear">Clear filters</button>');
+      return;
+    }
+    let html = '<table class="data-table"><thead><tr>' +
+      '<th>TIME (UTC)</th><th>ACTION</th><th>GATE</th><th>DIR</th><th>TREND</th>' +
+      '<th class="num">P_UP</th><th class="num">P_DN</th><th class="num">CONF</th>' +
+      '<th>STATUS</th><th>TEMPLATE</th></tr></thead><tbody>';
+    sg.items.forEach((s) => {
+      const sel = s.id === state.selectedSignalId ? ' selected' : '';
+      html += '<tr data-signal-id="' + escapeHtml(s.id) + '" tabindex="0" class="' + sel.trim() + '">' +
+        '<td>' + escapeHtml(shortTime(s.as_of_bar_close_utc)) + '</td>' +
+        '<td>' + badge(s.action_label, ACTION_CLASS[s.action_label]) + '</td>' +
+        '<td>' + badge(s.gate, GATE_CLASS[s.gate]) + '</td>' +
+        '<td>' + badge(s.direction, DIR_CLASS[s.direction]) + '</td>' +
+        '<td>' + badge(s.trend_regime, TREND_CLASS[s.trend_regime]) + '</td>' +
+        '<td class="num">' + fmtNum(s.probability && s.probability.up, 2) + '</td>' +
+        '<td class="num">' + fmtNum(s.probability && s.probability.down, 2) + '</td>' +
+        '<td class="num">' + fmtPct(s.confidence, 0) + '</td>' +
+        '<td>' + escapeHtml(s.status) + '</td>' +
+        '<td>' + escapeHtml(s.template_id || '-') + '</td>' +
+        '</tr>';
+    });
+    html += '</tbody></table>';
+    el.innerHTML = html;
+  }
+
+  async function selectSignal(id) {
+    state.selectedSignalId = id;
+    state.selectedSignal = null;
+    state.detailError = null;
+    state.detailLoading = true;
+    renderSignalsTable();
+    renderDetail();
+    const res = await api('api/v1/signals/' + encodeURIComponent(id));
+    if (state.selectedSignalId !== id) return;
+    state.detailLoading = false;
+    if (res.ok) {
+      state.selectedSignal = res.data;
+      state.detailError = null;
+    } else {
+      state.detailError = res.error;
+    }
+    renderDetail();
+  }
+
+  function kvBlock(obj, skip) {
+    if (!obj || typeof obj !== 'object') return '';
+    const rows = [];
+    Object.keys(obj).forEach((k) => {
+      if (skip && skip.indexOf(k) >= 0) return;
+      const v = obj[k];
+      let text;
+      if (v === null || v === undefined) text = 'null';
+      else if (typeof v === 'object') text = JSON.stringify(v);
+      else if (typeof v === 'boolean') text = v ? 'true' : 'false';
+      else text = String(v);
+      rows.push([k, text]);
+    });
+    return kvRows(rows);
+  }
+
+  function renderDetail() {
+    const el = $('sig-detail');
+    const idEl = $('sig-detail-id');
+    if (!el) return;
+    if (idEl) idEl.textContent = state.selectedSignalId || '-';
+    $$('[data-detail-tab]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.detailTab === state.detailTab);
+    });
+    if (state.detailError) {
+      el.innerHTML = banner('error', 'Signal detail failed: ' + errorText(state.detailError), 'signals-retry');
+      return;
+    }
+    if (state.detailLoading) {
+      el.innerHTML = skeleton(6);
+      return;
+    }
+    const sig = state.selectedSignal;
+    if (!sig) {
+      el.innerHTML = stateBox('No signal selected', 'Select a signal row to inspect its decision, reasons and raw JSON.');
+      return;
+    }
+    if (state.detailTab === 'reasons') {
+      let html = '';
+      if (sig.status !== 'OK' && Array.isArray(sig.status_reasons) && sig.status_reasons.length) {
+        html += '<p class="block-title">Status reasons</p><ul class="status-reasons">' +
+          sig.status_reasons.map((r) => '<li>' + escapeHtml(r) + '</li>').join('') + '</ul>';
+      }
+      html += '<p class="block-title" style="margin-top:var(--sp-3)">Decision reasons</p>';
+      if (Array.isArray(sig.reasons) && sig.reasons.length) {
+        html += '<ul class="reasons-list">' + sig.reasons.map((r) => '<li>' + escapeHtml(r) + '</li>').join('') + '</ul>';
+      } else {
+        html += '<div class="planned-note">No reasons recorded.</div>';
+      }
+      const diag = sig.diagnostics || {};
+      html += '<p class="block-title" style="margin-top:var(--sp-3)">Diagnostics</p>' + kvRows([
+        ['features_version', diag.features_version || 'n/a'],
+        ['latency_ms', diag.latency_ms !== undefined ? String(diag.latency_ms) : 'n/a'],
+        ['notes', Array.isArray(diag.notes) ? diag.notes.join(', ') : 'none'],
+      ]);
+      el.innerHTML = html;
+      return;
+    }
+    if (state.detailTab === 'json') {
+      const pretty = JSON.stringify(sig, null, 2);
+      el.innerHTML = '<div class="detail-actions">' +
+        '<button class="btn btn-sm" type="button" data-action="detail-copy">Copy JSON</button>' +
+        '<button class="btn btn-sm" type="button" data-action="detail-download">Download JSON</button></div>' +
+        '<pre class="json-view">' + escapeHtml(pretty) + '</pre>';
+      return;
+    }
+    const prob = sig.probability || {};
+    const preset = sig.preset || {};
+    const dq = sig.data_quality || {};
+    const rows = [
+      ['id', sig.id],
+      ['schema_version', sig.schema_version],
+      ['idempotency_key', sig.idempotency_key],
+      ['symbol / broker', sig.symbol + ' / ' + sig.broker_symbol],
+      ['timeframe', sig.timeframe],
+      ['status', sig.status],
+      ['action_label', sig.action_label],
+      ['action', sig.action],
+      ['gate', sig.gate],
+      ['direction', sig.direction],
+      ['trend_regime', sig.trend_regime],
+      ['probability', 'up ' + fmtNum(prob.up, 3) + ' / down ' + fmtNum(prob.down, 3) + ' / neutral ' + fmtNum(prob.neutral, 3)],
+      ['confidence', fmtPct(sig.confidence)],
+      ['horizon', sig.horizon_bars + ' bars (' + sig.horizon_minutes + ' min)'],
+      ['preset', (preset.template_id || '-') + '@' + (preset.template_version || '-') + ' / ' + (preset.model_id || '-') + '@' + (preset.model_version || '-')],
+      ['bar open UTC', sig.as_of_bar_open_utc],
+      ['bar close UTC', sig.as_of_bar_close_utc],
+      ['broker time', sig.broker_time],
+      ['generated UTC', sig.generated_utc],
+      ['expires UTC', sig.expires_at_utc],
+      ['ev_net', sig.ev_net ? JSON.stringify(sig.ev_net) : 'null'],
+      ['p_tp_before_sl', sig.p_tp_before_sl === null || sig.p_tp_before_sl === undefined ? 'null' : String(sig.p_tp_before_sl)],
+      ['spread pips', fmtNum(dq.spread_pips, 2) + (dq.spread_ok ? ' (ok)' : ' (above limit)')],
+      ['bars', (dq.bars_available !== undefined ? dq.bars_available : '?') + ' / ' + (dq.bars_required !== undefined ? dq.bars_required : '?')],
+      ['EA online', dq.ea_online ? 'true' : 'false'],
+      ['data_hash', sig.data_hash],
+    ];
+    el.innerHTML = kvRows(rows);
+  }
+
+  // ------------------------------------------------------------- Settings tab
+  const SETTINGS_SECTIONS = {
+    general: {
+      title: 'General',
+      desc: 'Server bind, startup behaviour and runtime data location. Host and port are loopback-only and can be changed only in config/settings.yaml or with --port.',
+      keys: ['general'],
+    },
+    symbol: {
+      title: 'Symbol & Template',
+      desc: 'Active single pair, timeframe, horizon and strategy template. The title bar can switch the active context in Phase 0.',
+      keys: ['symbol', 'strategy'],
+    },
+    decision: {
+      title: 'Decision',
+      desc: 'Thresholds for the single Decision Object: direction floor, margin, EV floor and cooldown.',
+      keys: ['decision'],
+    },
+    risk: {
+      title: 'Risk',
+      desc: 'Spread cap, volatility band and suggested sizing. Risk values are advisory; the EA never opens orders.',
+      keys: ['risk'],
+    },
+    market_data: {
+      title: 'Market Data Sources',
+      desc: 'Optional market context sources (MT5 calendar, Alpha Vantage, OSINT). All sources are disabled by default.',
+      keys: ['market_data'],
+    },
+    ea: {
+      title: 'EA Connector',
+      desc: 'Heartbeat timeout, snapshot cadence and the transient snapshot request flag for the single EA Connector.',
+      keys: ['ea'],
+    },
+    logging: {
+      title: 'Logging',
+      desc: 'In-memory log buffer size, retention of daily log files and log level.',
+      keys: ['logging'],
+    },
+  };
+
+  function displaySettingsValue(path, value) {
+    if (path.endsWith('api_key_obfuscated')) {
+      return value ? '(set, value hidden)' : '(not set)';
+    }
+    if (value === null || value === undefined) return 'null';
+    if (typeof value === 'boolean') return value ? 'true' : 'false';
+    if (typeof value === 'object') return JSON.stringify(value);
+    return String(value);
+  }
+
+  function flattenSettings(obj, prefix, out) {
+    Object.keys(obj).forEach((k) => {
+      const path = prefix ? prefix + '.' + k : k;
+      const v = obj[k];
+      if (v && typeof v === 'object' && !Array.isArray(v)) flattenSettings(v, path, out);
+      else out.push([path, displaySettingsValue(path, v)]);
+    });
+    return out;
+  }
+
+  async function loadSettings() {
+    state.settingsLoading = true;
+    state.settingsError = null;
+    if (state.activeTab === 'settings') renderSettings();
+    const res = await api('api/v1/settings');
+    state.settingsLoading = false;
+    if (res.ok) {
+      state.settings = res.data.settings;
+      state.settingsError = null;
+    } else {
+      state.settingsError = res.error;
+    }
+    syncTitlebar();
+    if (state.activeTab === 'settings') renderSettings();
+  }
+
+  function renderSettings() {
+    const el = $('settings-body');
+    if (!el) return;
+    if (state.settingsLoading && !state.settings) {
+      el.innerHTML = skeleton(8);
+      return;
+    }
+    if (state.settingsError && !state.settings) {
+      el.innerHTML = banner('error', 'Settings request failed: ' + errorText(state.settingsError), 'settings-retry');
+      return;
+    }
+    if (!state.settings) {
+      el.innerHTML = stateBox('No settings loaded', 'The engine did not return a settings document.');
+      return;
+    }
+    const section = SETTINGS_SECTIONS[state.settingsSection] || SETTINGS_SECTIONS.general;
+    const rows = [];
+    section.keys.forEach((k) => {
+      if (state.settings[k] && typeof state.settings[k] === 'object') flattenSettings(state.settings[k], k, rows);
+    });
+    let html = '<h3 class="settings-section-title">' + escapeHtml(section.title) + '</h3>' +
+      '<p class="settings-section-desc">' + escapeHtml(section.desc) + '</p>';
+    html += banner('info', 'Phase 0 shows settings read-only. The interactive editor arrives in Phase 1; the active symbol, timeframe and template can be changed from the title bar.');
+    if (section.keys.indexOf('general') >= 0) {
+      html += '<p class="block-title">Read-only fields</p>' + kvRows([['general.host (locked)', '127.0.0.1'], ['general.port', 'editable in settings.yaml or --port']]);
+    }
+    html += kvRows(rows);
+    el.innerHTML = html;
+  }
+
+  // ------------------------------------------------------- Broker & Data tab
+  async function refreshBroker() {
+    state.brokerLoaded = true;
+    if (!state.status) {
+      renderBrokerLoading();
+      await loadStatus();
+    } else {
+      await loadStatus();
+    }
+    renderBrokerLoading();
+    renderBroker();
+  }
+
+  function renderBrokerLoading() {
+    if (state.status) return;
+    ['broker-ea', 'broker-sessions', 'broker-quality'].forEach((id) => {
+      const el = $(id);
+      if (el) el.innerHTML = skeleton(5);
+    });
+    ['broker-profile', 'broker-spread', 'broker-contract'].forEach((id) => {
+      const el = $(id);
+      if (el) el.innerHTML = plannedNote('Arrives in Phase 1', 'Broker contract details are captured by the EA snapshot in Phase 1.');
+    });
+  }
+
+  function renderBroker() {
+    const eaEl = $('broker-ea');
+    if (!eaEl) return;
+    const st = state.status;
+    if (!st) {
+      if (state.statusError) {
+        eaEl.innerHTML = banner('error', 'Status request failed: ' + errorText(state.statusError), 'broker-retry');
+      } else {
+        eaEl.innerHTML = skeleton(6);
+      }
+      return;
+    }
+    const ea = st.ea || {};
+    const online = !!ea.online;
+    const meta = $('broker-ea-meta');
+    if (meta) meta.textContent = online ? 'ONLINE' : 'OFFLINE';
+    let html = '';
+    if (state.statusError) {
+      html += banner('warn', 'Status refresh failed; showing last known state (' + errorText(state.statusError) + ').', 'broker-retry');
+    }
+    if (!online) {
+      html += banner('info', 'Start PES_EA_Connector in MT5 on the active chart and allow WebRequest to http://127.0.0.1:8000 (Tools > Options > Expert Advisors).');
+    }
+    html += kvRows([
+      ['State', online ? 'ONLINE' : 'OFFLINE'],
+      ['EA version', ea.ea_version || 'n/a'],
+      ['Chart symbol', ea.chart_symbol || 'n/a'],
+      ['Chart timeframe', ea.chart_timeframe || 'n/a'],
+      ['Last handshake', ea.last_handshake_utc || 'never'],
+      ['Last heartbeat', ea.last_heartbeat_utc || 'never'],
+      ['Last snapshot', ea.last_snapshot_utc || 'never'],
+      ['Last ack', ea.last_ack_utc || 'never'],
+      ['Last activity age', ea.last_activity_age_seconds === null || ea.last_activity_age_seconds === undefined ? 'never' : fmtNum(ea.last_activity_age_seconds, 1) + ' s'],
+      ['Timeout', (ea.timeout_seconds !== undefined ? ea.timeout_seconds : 'n/a') + ' s'],
+      ['Handshakes / Heartbeats', (ea.handshake_count || 0) + ' / ' + (ea.heartbeat_count || 0)],
+      ['Snapshots / Acks', (ea.snapshot_count || 0) + ' / ' + (ea.ack_count || 0)],
+    ]);
+    eaEl.innerHTML = html;
+
+    const sessEl = $('broker-sessions');
+    const sessMeta = $('broker-sessions-meta');
+    if (sessEl) {
+      const market = st.market;
+      if (sessMeta) sessMeta.textContent = market ? (market.open ? 'OPEN' : 'CLOSED') : '-';
+      if (market) {
+        sessEl.innerHTML = kvRows([
+          ['Market', market.open ? 'OPEN' : 'CLOSED'],
+          ['Sessions source', market.sessions_source],
+          ['Broker GMT offset', fmtOffset(market.gmt_offset_minutes)],
+          ['Session windows', String(market.windows)],
+        ]) + '<p class="settings-section-desc" style="margin-top:var(--sp-3)">Windows come from the EA snapshot when available, otherwise from config/sessions_default.json (fallback UTC schedule).</p>';
+      } else {
+        sessEl.innerHTML = stateBox('No market state yet', 'Press Recompute to evaluate sessions and market hours.');
+      }
+    }
+
+    const qEl = $('broker-quality');
+    if (qEl) {
+      const dq = st.data_quality || (state.signal && state.signal.data_quality) || null;
+      if (!dq) {
+        qEl.innerHTML = stateBox('No gate evaluation yet', 'Press Recompute to run the status-gate evaluation.');
+      } else {
+        qEl.innerHTML = gateListHtml(dq, st.status);
+      }
+    }
+
+    const profileEl = $('broker-profile');
+    if (profileEl) profileEl.innerHTML = plannedNote('Broker profile arrives in Phase 1', 'Contract size, tick value, swap and commission estimate are captured by the EA snapshot in Phase 1.');
+    const spreadEl = $('broker-spread');
+    if (spreadEl) spreadEl.innerHTML = plannedNote('Spread statistics arrive in Phase 1', 'Median and p95 spread windows are computed once the MT5 feed is connected.');
+    const contractEl = $('broker-contract');
+    if (contractEl) contractEl.innerHTML = plannedNote('Symbol contract arrives in Phase 1', 'Digits, point, contract size and trading session windows are captured from the EA snapshot.');
+  }
+
+  // ----------------------------------------------------------- Evaluation tab
+  async function loadTemplates() {
+    state.templatesLoading = true;
+    if (state.templatesError) state.templatesError = null;
+    if (state.activeTab === 'evaluation') renderEvaluation();
+    const res = await api('api/v1/templates');
+    state.templatesLoading = false;
+    if (res.ok) {
+      state.templates = res.data.templates || [];
+      state.templatesActive = res.data.active || '';
+      state.templatesError = null;
+    } else {
+      state.templatesError = res.error;
+    }
+    populateSignalFilters();
+    syncTitlebar();
+    if (state.activeTab === 'evaluation') renderEvaluation();
+  }
+
+  function renderEvaluation() {
+    const tplEl = $('eval-templates');
+    const meta = $('eval-templates-meta');
+    const gateEl = $('eval-gate');
+    if (gateEl) {
+      gateEl.innerHTML = plannedNote('No evaluation results yet', 'Walk-forward validation, the release gate checklist and calibration diagnostics arrive in Phase 3-4.');
+    }
+    const chartsEl = $('eval-charts');
+    if (chartsEl) chartsEl.innerHTML = plannedNote('No calibration charts yet', 'Reliability diagrams, Brier score and log-loss curves arrive after the first trained model in Phase 4.');
+    const wfEl = $('eval-walkforward');
+    if (wfEl) wfEl.innerHTML = plannedNote('No walk-forward runs yet', 'Purged walk-forward folds with embargo are produced by the evaluation pipeline in Phase 3.');
+    if (!tplEl) return;
+    if (state.templatesLoading && !state.templates) {
+      tplEl.innerHTML = '<div style="padding:var(--sp-3)">' + skeleton(3) + '</div>';
+      return;
+    }
+    if (state.templatesError) {
+      tplEl.innerHTML = '<div style="padding:var(--sp-3)">' + banner('error', 'Templates request failed: ' + errorText(state.templatesError), 'eval-retry') + '</div>';
+      return;
+    }
+    const items = state.templates || [];
+    if (!items.length) {
+      tplEl.innerHTML = stateBox('No templates found', 'Add a strategy template JSON to config/templates/ and restart the engine.');
+      return;
+    }
+    let validCount = 0;
+    let html = '<table class="data-table"><thead><tr><th>ID</th><th>NAME</th><th>VERSION</th><th>BASELINE</th><th>STATUS</th><th>VALID</th><th>ERROR</th></tr></thead><tbody>';
+    items.forEach((t) => {
+      if (t.valid) validCount += 1;
+      const isActive = t.id === state.templatesActive;
+      html += '<tr>' +
+        '<td>' + escapeHtml(t.id) + (isActive ? ' ' + badge('ACTIVE', 'accent') : '') + '</td>' +
+        '<td>' + escapeHtml(t.name) + '</td>' +
+        '<td>' + escapeHtml(t.version) + '</td>' +
+        '<td>' + escapeHtml(t.baseline_type) + '</td>' +
+        '<td>' + escapeHtml(t.status) + '</td>' +
+        '<td>' + (t.valid ? badge('YES', 'ok') : badge('NO', 'error')) + '</td>' +
+        '<td>' + escapeHtml(t.error || '-') + '</td>' +
+        '</tr>';
+    });
+    html += '</tbody></table>';
+    tplEl.innerHTML = html;
+    if (meta) meta.textContent = validCount + ' valid / ' + items.length + ' total';
+  }
+
+  // ------------------------------------------------------------ Logs + SSE
+  function sortEvents() {
+    state.events.sort((a, b) => (a.ts < b.ts ? -1 : (a.ts > b.ts ? 1 : 0)));
+  }
+
+  async function loadInitialLogs() {
+    if (state.logInitial.loaded || state.logInitial.loading) return;
+    state.logInitial.loading = true;
+    state.logInitial.error = null;
+    if (state.activeTab === 'logs') renderLogs();
+    const res = await api('api/v1/logs?limit=500');
+    state.logInitial.loading = false;
+    if (res.ok) {
+      const incoming = res.data.events || [];
+      const merged = incoming.concat(state.events);
+      const seen = new Set();
+      state.events = merged.filter((ev) => {
+        const key = (ev.ts || '') + '|' + (ev.type || '') + '|' + (ev.message || '');
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      if (state.events.length > 2000) state.events = state.events.slice(-2000);
+      sortEvents();
+      state.logInitial.loaded = true;
+      state.logInitial.error = null;
+    } else {
+      state.logInitial.error = res.error;
+    }
+    if (state.activeTab === 'logs') renderLogs();
+    renderOverviewEvents();
+  }
+
+  function updateSseChrome() {
+    const chip = $('log-sse-chip');
+    const bannerEl = $('log-sse-banner');
+    if (chip) {
+      chip.dataset.state = state.sseConnected ? 'ok' : 'warn';
+      const led = chip.querySelector('.led');
+      if (led) led.className = 'led ' + (state.sseConnected ? 'ok' : 'warn');
+      const txt = chip.querySelector('[data-chip-text]');
+      if (txt) txt.textContent = state.sseConnected ? 'LIVE' : 'RETRYING';
+    }
+    if (bannerEl) bannerEl.hidden = state.sseConnected;
+  }
+
+  function pushEvent(ev) {
+    if (!ev || typeof ev !== 'object') return;
+    if (state.eventsPaused) {
+      state.logBuffer.push(ev);
+      if (state.logBuffer.length > 2000) state.logBuffer.shift();
+      return;
+    }
+    const last = state.events[state.events.length - 1];
+    if (last && last.ts === ev.ts && last.type === ev.type && last.message === ev.message) return;
+    state.events.push(ev);
+    if (state.events.length > 2000) state.events.shift();
+    if (state.activeTab === 'logs') renderLogs();
+    if (state.activeTab === 'overview') renderOverviewEvents();
+  }
+
+  function connectSSE() {
+    if (state.sse) {
+      try { state.sse.close(); } catch (err) { /* ignore */ }
+      state.sse = null;
+    }
+    if (state.sseRetryTimer) {
+      clearTimeout(state.sseRetryTimer);
+      state.sseRetryTimer = null;
+    }
+    if (typeof window.EventSource !== 'function') {
+      state.sseConnected = false;
+      updateSseChrome();
+      return;
+    }
+    let es;
+    try {
+      es = new EventSource('events');
+    } catch (err) {
+      state.sseConnected = false;
+      updateSseChrome();
+      state.sseRetryTimer = setTimeout(connectSSE, 5000);
+      return;
+    }
+    state.sse = es;
+    es.onopen = () => {
+      if (state.sse !== es) return;
+      state.sseConnected = true;
+      updateSseChrome();
+    };
+    es.onmessage = (msg) => {
+      if (state.sse !== es) return;
+      try {
+        const ev = JSON.parse(msg.data);
+        pushEvent(ev);
+      } catch (err) { /* ignore malformed frame */ }
+    };
+    es.onerror = () => {
+      if (state.sse !== es) return;
+      try { es.close(); } catch (err) { /* ignore */ }
+      state.sse = null;
+      state.sseConnected = false;
+      updateSseChrome();
+      state.sseRetryTimer = setTimeout(connectSSE, 5000);
+    };
+  }
+
+  function filteredEvents() {
+    const level = $('log-level') ? $('log-level').value : '';
+    const q = ($('log-filter') ? $('log-filter').value : '').trim().toLowerCase();
+    return state.events.filter((ev) => {
+      if (level && ev.level !== level) return false;
+      if (q) {
+        const hay = ((ev.type || '') + ' ' + (ev.message || '')).toLowerCase();
+        if (hay.indexOf(q) < 0) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderLogs() {
+    const view = $('log-view');
+    if (!view) return;
+    if (state.logInitial.loading && !state.logInitial.loaded) {
+      view.innerHTML = skeleton(12);
+      return;
+    }
+    if (state.logInitial.error && !state.events.length) {
+      view.innerHTML = banner('error', 'Logs request failed: ' + errorText(state.logInitial.error), 'logs-retry');
+      return;
+    }
+    const matched = filteredEvents();
+    if (!matched.length) {
+      view.innerHTML = stateBox('No log entries', 'No log entries match this filter.');
+      return;
+    }
+    const MAX_SHOWN = 200;
+    const shown = matched.slice(-MAX_SHOWN);
+    let html = '';
+    if (matched.length > MAX_SHOWN) {
+      html += '<div class="log-line"><span class="log-ts">-</span><span></span><span class="log-type">notice</span>' +
+        '<span class="log-msg">Showing the last ' + MAX_SHOWN + ' of ' + matched.length + ' matching entries. Narrow the filter to see older lines.</span></div>';
+    }
+    shown.forEach((ev) => {
+      const lvl = String(ev.level || 'INFO').toUpperCase();
+      const ts = ev.ts ? String(ev.ts).slice(11, 23) : '-';
+      html += '<div class="log-line">' +
+        '<span class="log-ts">' + escapeHtml(ts) + '</span>' +
+        '<span class="lvl-' + escapeHtml(lvl.toLowerCase()) + '">' + escapeHtml(lvl) + '</span>' +
+        '<span class="log-type">' + escapeHtml(ev.type || '-') + '</span>' +
+        '<span class="log-msg">' + escapeHtml(ev.message || '') + '</span>' +
+        '</div>';
+    });
+    view.innerHTML = html;
+    const auto = $('log-autoscroll');
+    if (!auto || auto.checked) view.scrollTop = view.scrollHeight;
+  }
+
+  // ----------------------------------------------------------- tabs / menus
+  const TAB_ORDER = ['overview', 'signals', 'settings', 'broker', 'evaluation', 'logs'];
+
+  function switchTab(name) {
+    if (TAB_ORDER.indexOf(name) < 0) return;
+    state.activeTab = name;
+    $$('.tab[data-tab]').forEach((btn) => {
+      const on = btn.dataset.tab === name;
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+      btn.tabIndex = on ? 0 : -1;
+    });
+    $$('[data-panel]').forEach((panel) => {
+      panel.hidden = panel.dataset.panel !== name;
+    });
+    if (name === 'overview') {
+      refreshOverview();
+    } else if (name === 'signals') {
+      if (!state.templates) loadTemplates();
+      loadSignals();
+      if (state.selectedSignalId && !state.selectedSignal) selectSignal(state.selectedSignalId);
+      else renderDetail();
+    } else if (name === 'settings') {
+      if (!state.settings) loadSettings();
+      else renderSettings();
+    } else if (name === 'broker') {
+      refreshBroker();
+    } else if (name === 'evaluation') {
+      loadTemplates();
+      renderEvaluation();
+    } else if (name === 'logs') {
+      updateSseChrome();
+      loadInitialLogs();
+      renderLogs();
+    }
+  }
+
+  function closeMenus() {
+    $$('.menu-popup').forEach((pop) => { pop.hidden = true; });
+    $$('.menu-trigger').forEach((trg) => { trg.setAttribute('aria-expanded', 'false'); });
+  }
+
+  function toggleMenu(trigger) {
+    const popup = trigger.parentElement ? trigger.parentElement.querySelector('.menu-popup') : null;
+    if (!popup) return;
+    const willOpen = popup.hidden;
+    closeMenus();
+    popup.hidden = !willOpen;
+    trigger.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  }
+
+  // --------------------------------------------------------------- actions
+  function downloadText(filename, text) {
+    const blob = new Blob([text], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    if (a.parentNode) a.parentNode.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      try { await navigator.clipboard.writeText(text); return true; } catch (err) { /* fall through */ }
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      if (ta.parentNode) ta.parentNode.removeChild(ta);
+      return ok;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  async function runRecompute() {
+    const btn = $('btn-recompute');
+    if (btn) btn.disabled = true;
+    const res = await api('api/v1/engine/recompute', { method: 'POST' });
+    if (btn) btn.disabled = false;
+    if (!res.ok) {
+      showToast('Recompute failed: ' + errorText(res.error), 'error');
+      return;
+    }
+    const doc = res.data;
+    state.signal = doc;
+    state.signalError = null;
+    showToast('Signal computed: ' + doc.action_label + ' (' + doc.status + ')', doc.status === 'OK' ? 'ok' : 'warn');
+    await loadStatus();
+    if (state.activeTab === 'overview') {
+      await refreshOverview();
+    } else if (state.activeTab === 'signals') {
+      await loadSignals();
+      selectSignal(doc.id);
+    } else if (state.activeTab === 'broker') {
+      renderBroker();
+    }
+  }
+
+  function showAbout() {
+    const st = state.status;
+    const ver = (st && st.service && st.service.version) || '0.1.0';
+    const phase = (st && st.service && st.service.phase !== undefined) ? st.service.phase : 0;
+    openModal({
+      title: 'About PREDICTIVE ENGINE',
+      bodyHtml: '<p>Quant signal machine for MetaTrader 5 (signal only; the EA Connector never opens orders).</p>' +
+        '<dl class="kv"><dt>Version</dt><dd>' + escapeHtml('v' + ver) + '</dd>' +
+        '<dt>Phase</dt><dd>' + escapeHtml('Phase ' + phase + ' - Foundation &amp; Contracts') + '</dd>' +
+        '<dt>Schema</dt><dd>' + escapeHtml((st && st.service && st.service.schema_version) || '1.0.0') + '</dd>' +
+        '<dt>Data feed</dt><dd>' + escapeHtml((st && st.active && st.active.feed) || 'fixture') + '</dd>' +
+        '<dt>API docs</dt><dd><a href="api/docs" target="_blank" rel="noopener">api/docs</a></dd></dl>' +
+        '<p style="margin-top:var(--sp-3)">Phase 0 uses a deterministic fixture feed. The strategy stub never emits a directional signal.</p>',
+      actions: [{ label: 'Close' }],
+    });
+  }
+
+  function confirmExit() {
+    openModal({
+      title: 'Exit PREDICTIVE ENGINE',
+      bodyHtml: '<p>This stops the signal engine and shuts down the local API server. Running trades are not touched (the EA never opens orders).</p>',
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Shut down',
+          kind: 'danger',
+          close: false,
+          onClick: async () => {
+            const res = await api('api/v1/engine/shutdown', { method: 'POST' });
+            closeModal();
+            openModal({
+              title: 'Server shutting down',
+              bodyHtml: res.ok
+                ? '<p>The engine has stopped and the server is closing. You can close this browser tab.</p>'
+                : '<p>Shutdown request failed: ' + escapeHtml(errorText(res.error)) + '</p>',
+              actions: [{ label: 'Close' }],
+            });
+            applyChrome();
+            loadStatus();
+          },
+        },
+      ],
+    });
+  }
+
+  async function exportSignal() {
+    const res = await api('api/v1/signal');
+    if (!res.ok) {
+      const code = res.error && res.error.code;
+      if (code === 'NO_SIGNAL') showToast('No signal to export yet. Press Recompute first.', 'warn');
+      else showToast('Export failed: ' + errorText(res.error), 'error');
+      return;
+    }
+    const doc = res.data;
+    downloadText('signal-' + doc.id + '.json', JSON.stringify(doc, null, 2));
+    showToast('Exported signal ' + doc.id, 'ok');
+  }
+
+  async function refreshActiveTab() {
+    await loadStatus();
+    if (state.activeTab === 'overview') await refreshOverview();
+    else if (state.activeTab === 'signals') { await loadTemplates(); await loadSignals(); }
+    else if (state.activeTab === 'settings') await loadSettings();
+    else if (state.activeTab === 'broker') await refreshBroker();
+    else if (state.activeTab === 'evaluation') { await loadTemplates(); renderEvaluation(); }
+    else if (state.activeTab === 'logs') { state.logInitial.loaded = false; await loadInitialLogs(); renderLogs(); }
+  }
+
+  async function doAction(action) {
+    closeMenus();
+    switch (action) {
+      case 'start': {
+        const res = await api('api/v1/engine/start', { method: 'POST' });
+        if (res.ok) showToast(res.data.changed ? 'Engine started.' : 'Engine was already running.', 'ok');
+        else showToast('Start failed: ' + errorText(res.error), 'error');
+        await loadStatus();
+        break;
+      }
+      case 'stop': {
+        const res = await api('api/v1/engine/stop', { method: 'POST' });
+        if (res.ok) showToast(res.data.changed ? 'Engine stopped.' : 'Engine was already stopped.', 'ok');
+        else showToast('Stop failed: ' + errorText(res.error), 'error');
+        await loadStatus();
+        break;
+      }
+      case 'recompute':
+        await runRecompute();
+        break;
+      case 'export':
+        await exportSignal();
+        break;
+      case 'refresh':
+        await refreshActiveTab();
+        showToast('Refreshed.', 'ok');
+        break;
+      case 'exit':
+        confirmExit();
+        break;
+      case 'about':
+        showAbout();
+        break;
+      case 'open-docs':
+        window.open('api/docs', '_blank', 'noopener');
+        break;
+      case 'overview-retry':
+        await refreshOverview();
+        break;
+      case 'signals-retry':
+        await loadSignals();
+        break;
+      case 'settings-retry':
+        await loadSettings();
+        break;
+      case 'broker-retry':
+        await refreshBroker();
+        break;
+      case 'eval-retry':
+        await loadTemplates();
+        renderEvaluation();
+        break;
+      case 'logs-retry':
+        state.logInitial.loaded = false;
+        state.logInitial.error = null;
+        await loadInitialLogs();
+        renderLogs();
+        break;
+      case 'signals-clear': {
+        ['sig-f-symbol', 'sig-f-timeframe', 'sig-f-status', 'sig-f-action', 'sig-f-template'].forEach((id) => {
+          const el = $(id);
+          if (el) el.value = '';
+        });
+        readFilters();
+        state.signals.offset = 0;
+        await loadSignals();
+        break;
+      }
+      case 'detail-copy': {
+        if (!state.selectedSignal) break;
+        const ok = await copyText(JSON.stringify(state.selectedSignal, null, 2));
+        showToast(ok ? 'Signal JSON copied to clipboard.' : 'Copy failed; select the text manually.', ok ? 'ok' : 'error');
+        break;
+      }
+      case 'detail-download': {
+        if (!state.selectedSignal) break;
+        const sig = state.selectedSignal;
+        downloadText('signal-' + sig.id + '.json', JSON.stringify(sig, null, 2));
+        showToast('Downloaded signal ' + sig.id, 'ok');
+        break;
+      }
+      case 'open-signals':
+        switchTab('signals');
+        break;
+      case 'open-logs':
+        switchTab('logs');
+        break;
+      default:
+        break;
+    }
+  }
+
+  // ------------------------------------------------------------------ events
+  function bindEvents() {
+    document.addEventListener('click', (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+
+      const trigger = target.closest('.menu-trigger');
+      if (trigger) {
+        toggleMenu(trigger);
+        return;
+      }
+      if (!target.closest('.menu')) closeMenus();
+
+      const tabJump = target.closest('[data-tab-jump]');
+      if (tabJump) {
+        closeMenus();
+        switchTab(tabJump.dataset.tabJump);
+        return;
+      }
+      const tabBtn = target.closest('.tab[data-tab]');
+      if (tabBtn) {
+        switchTab(tabBtn.dataset.tab);
+        return;
+      }
+      const actionEl = target.closest('[data-action]');
+      if (actionEl) {
+        if (actionEl.disabled) return;
+        doAction(actionEl.dataset.action);
+        return;
+      }
+      const sectionBtn = target.closest('[data-settings-section]');
+      if (sectionBtn) {
+        state.settingsSection = sectionBtn.dataset.settingsSection;
+        $$('[data-settings-section]').forEach((b) => b.classList.toggle('active', b === sectionBtn));
+        renderSettings();
+        return;
+      }
+      const detailBtn = target.closest('[data-detail-tab]');
+      if (detailBtn) {
+        state.detailTab = detailBtn.dataset.detailTab;
+        renderDetail();
+        return;
+      }
+      const row = target.closest('tr[data-signal-id]');
+      if (row) {
+        const id = row.dataset.signalId;
+        if (state.activeTab === 'overview') {
+          switchTab('signals');
+          selectSignal(id);
+        } else {
+          selectSignal(id);
+        }
+      }
+    });
+
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        if (!$('modal').hidden) { closeModal(); return; }
+        closeMenus();
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'l') {
+        event.preventDefault();
+        if (state.activeTab !== 'logs') switchTab('logs');
+        const input = $('log-filter');
+        if (input) input.focus();
+        return;
+      }
+      const fkeys = { F1: 'overview', F2: 'signals', F3: 'settings', F4: 'broker', F5: 'evaluation', F6: 'logs' };
+      if (fkeys[event.key]) {
+        event.preventDefault();
+        switchTab(fkeys[event.key]);
+        const btn = document.querySelector('.tab[data-tab="' + fkeys[event.key] + '"]');
+        if (btn) btn.focus();
+        return;
+      }
+      // Arrow-key navigation inside the tab strip.
+      const active = document.activeElement;
+      if (active && active.classList && active.classList.contains('tab') && (event.key === 'ArrowRight' || event.key === 'ArrowLeft')) {
+        event.preventDefault();
+        const idx = TAB_ORDER.indexOf(state.activeTab);
+        const next = (idx + (event.key === 'ArrowRight' ? 1 : TAB_ORDER.length - 1)) % TAB_ORDER.length;
+        switchTab(TAB_ORDER[next]);
+        const btn = document.querySelector('.tab[data-tab="' + TAB_ORDER[next] + '"]');
+        if (btn) btn.focus();
+      }
+    });
+
+    $('ctx-symbol').addEventListener('change', (event) => {
+      const value = event.target.value;
+      applyContextChange((cfg) => { cfg.symbol.symbol = value; }, 'symbol ' + value);
+    });
+    $('ctx-timeframe').addEventListener('change', (event) => {
+      const value = event.target.value;
+      applyContextChange((cfg) => { cfg.symbol.timeframe = value; }, 'timeframe ' + value);
+    });
+    $('ctx-template').addEventListener('change', (event) => {
+      const value = event.target.value;
+      applyContextChange((cfg) => { cfg.strategy.template = value; }, 'template ' + value);
+    });
+
+    $('sig-filters').addEventListener('submit', (event) => {
+      event.preventDefault();
+      readFilters();
+      state.signals.offset = 0;
+      loadSignals();
+    });
+    $('sig-reset').addEventListener('click', () => doAction('signals-clear'));
+    $('sig-prev').addEventListener('click', () => {
+      state.signals.offset = Math.max(0, state.signals.offset - state.signals.limit);
+      loadSignals();
+    });
+    $('sig-next').addEventListener('click', () => {
+      if (state.signals.offset + state.signals.limit < state.signals.total) {
+        state.signals.offset += state.signals.limit;
+        loadSignals();
+      }
+    });
+
+    $('log-level').addEventListener('change', renderLogs);
+    $('log-filter').addEventListener('input', renderLogs);
+    $('log-pause').addEventListener('click', () => {
+      state.eventsPaused = !state.eventsPaused;
+      const txt = $('log-pause-text');
+      if (state.eventsPaused) {
+        if (txt) txt.textContent = 'Resume';
+        showToast('Log stream paused. New events are buffered.', 'info');
+      } else {
+        if (state.logBuffer.length) {
+          state.events = state.events.concat(state.logBuffer);
+          if (state.events.length > 2000) state.events = state.events.slice(-2000);
+          sortEvents();
+          state.logBuffer = [];
+        }
+        if (txt) txt.textContent = 'Pause';
+        renderLogs();
+        showToast('Log stream resumed.', 'ok');
+      }
+    });
+    $('log-clear').addEventListener('click', () => {
+      state.events = [];
+      state.logBuffer = [];
+      renderLogs();
+      renderOverviewEvents();
+      showToast('Log view cleared. Server history is unchanged.', 'info');
+    });
+    $('log-autoscroll').addEventListener('change', renderLogs);
+
+    $('modal-close').addEventListener('click', closeModal);
+    $('modal').addEventListener('click', (event) => {
+      if (event.target === $('modal')) closeModal();
+    });
+    window.addEventListener('beforeunload', () => {
+      if (state.sse) {
+        try { state.sse.close(); } catch (err) { /* ignore */ }
+      }
+      if (state.sseRetryTimer) clearTimeout(state.sseRetryTimer);
+    });
+  }
+
+  function init() {
+    bindEvents();
+    updateClock();
+    updateSseChrome();
+    connectSSE();
+    setInterval(updateClock, 1000);
+    setInterval(() => { loadStatus(); }, 5000);
+    Promise.all([loadStatus(), loadSettings(), loadTemplates(), loadInitialLogs()]).then(() => {
+      syncTitlebar();
+      populateSignalFilters();
+      switchTab('overview');
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();

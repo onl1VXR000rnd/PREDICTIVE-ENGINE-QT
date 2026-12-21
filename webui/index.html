@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PREDICTIVE ENGINE - Quant Signal Machine</title>
+  <link rel="icon" type="image/svg+xml" href="vendor/icons/logo.svg">
+  <!-- Tailwind browser build di-vendor lokal (offline); styles.css tetap memberi layout dasar bila gagal dimuat. -->
+  <script src="vendor/tailwind-browser.js"></script>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app" class="app-shell">
+
+  <!-- ======================================================= TITLEBAR (32px) -->
+  <header class="titlebar" role="banner">
+    <div class="titlebar-id">
+      <svg class="icon icon-sm" aria-hidden="true"><use href="vendor/icons/sprite.svg#i-logo"></use></svg>
+      <span class="titlebar-name">PREDICTIVE ENGINE</span>
+      <span class="titlebar-sub">Quant Signal Machine</span>
+      <span class="badge accent" id="phase-badge">PHASE 0</span>
+    </div>
+    <div class="titlebar-context" aria-label="Active context">
+      <label class="sr-only" for="ctx-symbol">Active symbol</label>
+      <select id="ctx-symbol" class="select select-compact" title="Active symbol (applies via settings API)" disabled></select>
+      <label class="sr-only" for="ctx-timeframe">Active timeframe</label>
+      <select id="ctx-timeframe" class="select select-compact" title="Active timeframe (applies via settings API)" disabled>
+        <option value="M5">M5</option>
+        <option value="M15">M15</option>
+        <option value="M30">M30</option>
+        <option value="H1">H1</option>
+        <option value="H4">H4</option>
+        <option value="D1">D1</option>
+      </select>
+      <label class="sr-only" for="ctx-template">Active template</label>
+      <select id="ctx-template" class="select select-compact" title="Active strategy template" disabled></select>
+    </div>
+    <div class="window-controls" aria-hidden="true">
+      <span title="Minimize (decorative)">_</span>
+      <span title="Maximize (decorative)">&#9633;</span>
+      <span title="Close (decorative - use File > Exit)">&#215;</span>
+    </div>
+  </header>
+
+  <!-- ======================================================== MENUBAR (26px) -->
+  <nav class="menubar" role="menubar" aria-label="Application menu">
+    <div class="menu" data-menu>
+      <button class="menu-trigger" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">File</button>
+      <div class="menu-popup" role="menu" hidden>
+        <button class="menu-item" type="button" role="menuitem" data-action="exit"><span>Exit</span><svg class="icon icon-sm" aria-hidden="true"><use href="vendor/icons/sprite.svg#i-exit"></use></svg></button>
+      </div>
+    </div>
+    <div class="menu" data-menu>
+      <button class="menu-trigger" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">Engine</button>
+      <div class="menu-popup" role="menu" hidden>
+        <button class="menu-item" type="button" role="menuitem" data-action="start"><span>Start engine</span></button>
+        <button class="menu-item" type="button" role="menuitem" data-action="stop"><span>Stop engine</span></button>
+        <div class="menu-sep" role="separator"></div>
+        <button class="menu-item" type="button" role="menuitem" data-action="recompute"><span>Recompute current bar</span></button>
+      </div>
+    </div>
+    <div class="menu" data-menu>
+      <button class="menu-trigger" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">Data</button>
+      <div class="menu-popup" role="menu" hidden>
+        <button class="menu-item" type="button" role="menuitem" data-action="refresh"><span>Refresh status</span></button>
+        <button class="menu-item" type="button" role="menuitem" data-action="open-docs"><span>Open API docs</span></button>
+      </div>
+    </div>
+    <div class="menu" data-menu>
+      <button class="menu-trigger" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">View</button>
+      <div class="menu-popup" role="menu" hidden>
+        <button class="menu-item" type="button" role="menuitem" data-tab-jump="overview"><span>Overview</span><kbd>F1</kbd></button>
+        <button class="menu-item" type="button" role="menuitem" data-tab-jump="signals"><span>Signals</span><kbd>F2</kbd></button>
+        <button class="menu-item" type="button" role="menuitem" data-tab-jump="settings"><span>Settings</span><kbd>F3</kbd></button>
+        <button class="menu-item" type="button" role="menuitem" data-tab-jump="broker"><span>Broker &amp; Data</span><kbd>F4</kbd></button>
+        <button class="menu-item" type="button" role="menuitem" data-tab-jump="evaluation"><span>Evaluation</span><kbd>F5</kbd></button>
+        <button class="menu-item" type="button" role="menuitem" data-tab-jump="logs"><span>Logs</span><kbd>F6</kbd></button>
+      </div>
+    </div>
+    <div class="menu" data-menu>
+      <button class="menu-trigger" type="button" role="menuitem" aria-haspopup="true" aria-expanded="false">Help</button>
+      <div class="menu-popup" role="menu" hidden>
+        <button class="menu-item" type="button" role="menuitem" data-action="about"><span>About PREDICTIVE ENGINE</span></button>
+      </div>
+    </div>
+  </nav>
+
+  <!-- ======================================================== TOOLBAR (44px) -->
+  <div class="toolbar" role="toolbar" aria-label="Engine toolbar">
+    <button class="btn" type="button" id="btn-start" data-action="start">
+      <svg class="icon icon-sm" aria-hidden="true"><use href="vendor/icons/sprite.svg#i-play"></use></svg>Start
+    </button>
+    <button class="btn" type="button" id="btn-stop" data-action="stop">
+      <svg class="icon icon-sm" aria-hidden="true"><use href="vendor/icons/sprite.svg#i-stop"></use></svg>Stop
+    </button>
+    <span class="toolbar-sep" aria-hidden="true"></span>
+    <button class="btn" type="button" id="btn-recompute" data-action="recompute">
+      <svg class="icon icon-sm" aria-hidden="true"><use href="vendor/icons/sprite.svg#i-refresh"></use></svg>Recompute
+    </button>
+    <button class="btn" type="button" id="btn-export" data-action="export">
+      <svg class="icon icon-sm" aria-hidden="true"><use href="vendor/icons/sprite.svg#i-download"></use></svg>Export JSON
+    </button>
+    <div class="toolbar-chips">
+      <span class="chip" id="chip-engine" data-state="neutral">
+        <span class="led"></span>ENGINE: <span data-chip-text>STOPPED</span>
+      </span>
+      <span class="chip" id="chip-ea" data-state="neutral">
+        <span class="led"></span>EA: <span data-chip-text>OFFLINE</span>
+      </span>
+      <span class="chip" id="chip-feed" data-state="neutral">
+        <span class="led"></span>FEED: <span data-chip-text>-</span>
+      </span>
+    </div>
+  </div>
+
+  <!-- ====================================================== TAB STRIP (30px) -->
+  <div class="tabstrip" role="tablist" aria-label="Workspace tabs">
+    <button class="tab" type="button" role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" data-tab="overview">Overview<kbd>F1</kbd></button>
+    <button class="tab" type="button" role="tab" id="tab-signals" aria-controls="panel-signals" aria-selected="false" data-tab="signals" tabindex="-1">Signals<kbd>F2</kbd></button>
+    <button class="tab" type="button" role="tab" id="tab-settings" aria-controls="panel-settings" aria-selected="false" data-tab="settings" tabindex="-1">Settings<kbd>F3</kbd></button>
+    <button class="tab" type="button" role="tab" id="tab-broker" aria-controls="panel-broker" aria-selected="false" data-tab="broker" tabindex="-1">Broker &amp; Data<kbd>F4</kbd></button>
+    <button class="tab" type="button" role="tab" id="tab-evaluation" aria-controls="panel-evaluation" aria-selected="false" data-tab="evaluation" tabindex="-1">Evaluation<kbd>F5</kbd></button>
+    <button class="tab" type="button" role="tab" id="tab-logs" aria-controls="panel-logs" aria-selected="false" data-tab="logs" tabindex="-1">Logs<kbd>F6</kbd></button>
+  </div>
+
+  <!-- ============================================================= WORKSPACE -->
+  <main class="workspace" id="workspace">
+
+    <!-- Tab 1: Overview -->
+    <section class="tab-panel" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview" data-panel="overview">
+      <div class="overview-grid">
+        <section class="panel ov-decision" aria-label="Decision">
+          <div class="panel-head"><span>Decision</span><span class="panel-meta" id="ov-template">-</span></div>
+          <div class="panel-body" id="ov-decision"></div>
+        </section>
+        <section class="panel ov-chart" aria-label="Price chart">
+          <div class="panel-head"><span>Price Chart</span><span class="panel-meta">M15</span></div>
+          <div class="panel-body" id="ov-chart"></div>
+        </section>
+        <div class="ov-market-col">
+          <section class="panel" aria-label="Market state">
+            <div class="panel-head"><span>Market State</span><span class="panel-meta">Phase 2</span></div>
+            <div class="panel-body" id="ov-market"></div>
+          </section>
+          <section class="panel" aria-label="Data quality and gates">
+            <div class="panel-head"><span>Data Quality &amp; Gates</span><span class="panel-meta" id="ov-quality-meta">-</span></div>
+            <div class="panel-body" id="ov-quality"></div>
+          </section>
+        </div>
+        <section class="panel ov-signals" aria-label="Recent signals">
+          <div class="panel-head"><span>Recent Signals</span><span class="panel-meta" id="ov-recent-meta">-</span></div>
+          <div class="panel-body flush" id="ov-recent"></div>
+        </section>
+        <section class="panel ov-events" aria-label="Live events">
+          <div class="panel-head"><span>Live Events (SSE)</span><span class="panel-meta" id="ov-events-meta">-</span></div>
+          <div class="panel-body" id="ov-events"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- Tab 2: Signals -->
+    <section class="tab-panel" id="panel-signals" role="tabpanel" aria-labelledby="tab-signals" data-panel="signals" hidden>
+      <div class="split">
+        <section class="panel" aria-label="Signal history">
+          <div class="panel-head"><span>Signals</span><span class="panel-meta" id="sig-pager">-</span></div>
+          <form class="filterbar" id="sig-filters">
+            <label class="sr-only" for="sig-f-symbol">Filter symbol</label>
+            <select id="sig-f-symbol" class="select"><option value="">Symbol: all</option></select>
+            <label class="sr-only" for="sig-f-timeframe">Filter timeframe</label>
+            <select id="sig-f-timeframe" class="select">
+              <option value="">TF: all</option>
+              <option value="M5">M5</option><option value="M15">M15</option><option value="M30">M30</option>
+              <option value="H1">H1</option><option value="H4">H4</option><option value="D1">D1</option>
+            </select>
+            <label class="sr-only" for="sig-f-status">Filter status</label>
+            <select id="sig-f-status" class="select">
+              <option value="">Status: all</option>
+              <option value="OK">OK</option><option value="WAIT_THROTTLE">WAIT_THROTTLE</option>
+              <option value="MARKET_CLOSED">MARKET_CLOSED</option><option value="INSUFFICIENT_DATA">INSUFFICIENT_DATA</option>
+            </select>
+            <label class="sr-only" for="sig-f-action">Filter action</label>
+            <select id="sig-f-action" class="select">
+              <option value="">Action: all</option>
+              <option value="BUY">BUY</option><option value="SELL">SELL</option><option value="HOLD">HOLD</option>
+              <option value="WAIT_THROTTLE">WAIT_THROTTLE</option><option value="MARKET_CLOSED">MARKET_CLOSED</option>
+              <option value="INSUFFICIENT_DATA">INSUFFICIENT_DATA</option>
+            </select>
+            <label class="sr-only" for="sig-f-template">Filter template</label>
+            <select id="sig-f-template" class="select"><option value="">Template: all</option></select>
+            <button class="btn" type="submit">Apply</button>
+            <button class="btn" type="button" id="sig-reset">Reset</button>
+            <span class="spacer"></span>
+            <button class="btn icon-only" type="button" id="sig-prev" aria-label="Previous page">&#8249;</button>
+            <button class="btn icon-only" type="button" id="sig-next" aria-label="Next page">&#8250;</button>
+          </form>
+          <div class="panel-body flush table-wrap" id="sig-table"></div>
+        </section>
+        <section class="panel" aria-label="Signal detail">
+          <div class="panel-head"><span>Signal Detail</span><span class="panel-meta" id="sig-detail-id">-</span></div>
+          <div class="subtabs" role="tablist" aria-label="Signal detail views">
+            <button class="subtab active" type="button" data-detail-tab="decision">Decision</button>
+            <button class="subtab" type="button" data-detail-tab="reasons">Reasons</button>
+            <button class="subtab" type="button" data-detail-tab="json">JSON</button>
+          </div>
+          <div class="panel-body" id="sig-detail"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- Tab 3: Settings -->
+    <section class="tab-panel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" data-panel="settings" hidden>
+      <div class="settings-grid">
+        <nav class="rail" aria-label="Settings sections">
+          <button class="rail-item active" type="button" data-settings-section="general">General</button>
+          <button class="rail-item" type="button" data-settings-section="symbol">Symbol &amp; Template</button>
+          <button class="rail-item" type="button" data-settings-section="decision">Decision</button>
+          <button class="rail-item" type="button" data-settings-section="risk">Risk</button>
+          <button class="rail-item" type="button" data-settings-section="market_data">Market Data Sources</button>
+          <button class="rail-item" type="button" data-settings-section="ea">EA Connector</button>
+          <button class="rail-item" type="button" data-settings-section="logging">Logging</button>
+        </nav>
+        <section class="panel" aria-label="Settings content">
+          <div class="panel-head"><span>Settings / Engine Control</span><span class="panel-meta">Read-only in Phase 0</span></div>
+          <div class="panel-body" id="settings-body"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- Tab 4: Broker & Data -->
+    <section class="tab-panel" id="panel-broker" role="tabpanel" aria-labelledby="tab-broker" data-panel="broker" hidden>
+      <div class="broker-grid">
+        <section class="panel" aria-label="EA connection">
+          <div class="panel-head"><span>EA Connection</span><span class="panel-meta" id="broker-ea-meta">-</span></div>
+          <div class="panel-body" id="broker-ea"></div>
+        </section>
+        <section class="panel" aria-label="Broker profile">
+          <div class="panel-head"><span>Broker Profile</span><span class="panel-meta">Phase 1</span></div>
+          <div class="panel-body" id="broker-profile"></div>
+        </section>
+        <section class="panel" aria-label="Spread statistics">
+          <div class="panel-head"><span>Spread Statistics</span><span class="panel-meta">Phase 1</span></div>
+          <div class="panel-body" id="broker-spread"></div>
+        </section>
+        <section class="panel" aria-label="Sessions">
+          <div class="panel-head"><span>Sessions</span><span class="panel-meta" id="broker-sessions-meta">-</span></div>
+          <div class="panel-body" id="broker-sessions"></div>
+        </section>
+        <section class="panel" aria-label="Symbol contract">
+          <div class="panel-head"><span>Symbol Contract</span><span class="panel-meta">Phase 1</span></div>
+          <div class="panel-body" id="broker-contract"></div>
+        </section>
+        <section class="panel" aria-label="Data quality">
+          <div class="panel-head"><span>Data Quality</span><span class="panel-meta">Phase 0</span></div>
+          <div class="panel-body" id="broker-quality"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- Tab 5: Evaluation -->
+    <section class="tab-panel" id="panel-evaluation" role="tabpanel" aria-labelledby="tab-evaluation" data-panel="evaluation" hidden>
+      <div class="evaluation-grid">
+        <section class="panel" aria-label="Release gate">
+          <div class="panel-head"><span>Release Gate Checklist</span><span class="panel-meta">Phase 3-4</span></div>
+          <div class="panel-body" id="eval-gate"></div>
+        </section>
+        <section class="panel" aria-label="Templates">
+          <div class="panel-head"><span>Templates</span><span class="panel-meta" id="eval-templates-meta">-</span></div>
+          <div class="panel-body flush table-wrap" id="eval-templates"></div>
+        </section>
+        <section class="panel" aria-label="Calibration and equity">
+          <div class="panel-head"><span>Calibration &amp; Equity Curve</span><span class="panel-meta">Phase 4</span></div>
+          <div class="panel-body" id="eval-charts"></div>
+        </section>
+        <section class="panel" aria-label="Walk-forward results">
+          <div class="panel-head"><span>Walk-Forward &amp; Ablation</span><span class="panel-meta">Phase 3-4</span></div>
+          <div class="panel-body" id="eval-walkforward"></div>
+        </section>
+      </div>
+    </section>
+
+    <!-- Tab 6: Logs -->
+    <section class="tab-panel" id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" data-panel="logs" hidden>
+      <section class="panel logs-panel" aria-label="Engine logs">
+        <div class="log-toolbar">
+          <label class="sr-only" for="log-level">Filter level</label>
+          <select id="log-level" class="select">
+            <option value="">Level: all</option>
+            <option value="ERROR">ERROR</option>
+            <option value="WARN">WARN</option>
+            <option value="INFO">INFO</option>
+            <option value="DEBUG">DEBUG</option>
+          </select>
+          <label class="sr-only" for="log-filter">Filter text</label>
+          <input id="log-filter" class="input" type="search" placeholder="Filter text (Ctrl+L)" autocomplete="off">
+          <button class="btn" type="button" id="log-pause">
+            <svg class="icon icon-sm" aria-hidden="true"><use href="vendor/icons/sprite.svg#i-pause"></use></svg><span id="log-pause-text">Pause</span>
+          </button>
+          <button class="btn" type="button" id="log-clear">
+            <svg class="icon icon-sm" aria-hidden="true"><use href="vendor/icons/sprite.svg#i-trash"></use></svg>Clear
+          </button>
+          <label class="check"><input type="checkbox" id="log-autoscroll" checked> Auto-scroll</label>
+          <span class="spacer"></span>
+          <span class="chip" id="log-sse-chip" data-state="warn"><span class="led"></span>SSE: <span data-chip-text>CONNECTING</span></span>
+        </div>
+        <div class="banner error" id="log-sse-banner" role="status" hidden>
+          <svg class="icon icon-sm" aria-hidden="true"><use href="vendor/icons/sprite.svg#i-alert"></use></svg>
+          <div class="banner-text">SSE disconnected - trying to reconnect in 5 s.</div>
+        </div>
+        <div class="log-panel-body">
+          <div class="log-view" id="log-view" role="log" aria-live="polite" aria-label="Engine log"></div>
+        </div>
+      </section>
+    </section>
+  </main>
+
+  <!-- ====================================================== STATUS BAR (26px) -->
+  <footer class="statusbar" role="contentinfo">
+    <span class="sb-item"><span class="led" id="sb-status-led"></span><strong id="sb-status">NO DATA</strong></span>
+    <span class="sb-item" id="sb-context">- / -</span>
+    <span class="sb-item" id="sb-bar">Bar -</span>
+    <span class="sb-item" id="sb-ea">EA -</span>
+    <span class="sb-item" id="sb-feed">FEED -</span>
+    <span class="sb-spacer"></span>
+    <span class="sb-item" id="sb-version">v0.1.0 / Phase 0</span>
+    <span class="sb-item" id="sb-clock">- UTC</span>
+  </footer>
+</div>
+
+<!-- ============================================================== MODAL -->
+<div class="modal-backdrop" id="modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-head">
+      <span id="modal-title">Dialog</span>
+      <button class="btn icon-only btn-sm" type="button" id="modal-close" aria-label="Close dialog">
+        <svg class="icon icon-sm" aria-hidden="true"><use href="vendor/icons/sprite.svg#i-close"></use></svg>
+      </button>
+    </div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-foot" id="modal-foot"></div>
+  </div>
+</div>
+
+<!-- ============================================================== TOASTS -->
+<div class="toast-stack" id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,777 @@
+"""EventBus, EaSession, jam pasar, dan SignalEngine (kerangka + scheduler Fase 0).
+
+Fase 0 menghasilkan sinyal stub dari template sanity `vol_regime_only`:
+- tidak pernah mengklaim arah (direction selalu UNCERTAIN, action HOLD)
+- gerbang status tetap ditegakkan: MARKET_CLOSED > INSUFFICIENT_DATA > WAIT_THROTTLE > OK
+- probabilitas adalah base rate 50/50 yang tidak informatif (bukan prediksi)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+from core import ENGINE_VERSION, PHASE, SCHEMA_VERSION
+from core.config import ConfigStore
+from core.contracts import format_offset, format_utc, tf_minutes, validate_document
+from core.data_feed import Bar, DataFeed, floor_utc
+from core.decision import derive_decision
+from core.storage import Storage
+
+PHASE0_MODEL_ID = "stub_rule"
+PHASE0_MODEL_VERSION = "0.1.0"
+PHASE0_FEATURES_VERSION = "0.0.0-phase0"
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# --------------------------------------------------------------------- EventBus
+def _safe_put(queue: asyncio.Queue, item: dict[str, Any]) -> None:
+    try:
+        queue.put_nowait(item)
+    except asyncio.QueueFull:
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        try:
+            queue.put_nowait(item)
+        except asyncio.QueueFull:
+            pass
+
+
+class EventBus:
+    """Buffer event di memori + fan-out SSE + append ke data/logs/engine.log."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], datetime] = utc_now,
+        max_lines: int = 2000,
+        storage: Storage | None = None,
+    ) -> None:
+        self._clock = clock
+        self._storage = storage
+        self._lock = threading.RLock()
+        self._events: deque[dict[str, Any]] = deque(maxlen=max(100, int(max_lines)))
+        self._subscribers: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = {}
+        self._next_sub_id = 1
+
+    def publish(
+        self,
+        level: str,
+        event_type: str,
+        message: str,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        signal_id: str | None = None,
+        data: dict[str, Any] | None = None,
+        ts: datetime | None = None,
+    ) -> dict[str, Any]:
+        event: dict[str, Any] = {
+            "ts": format_utc(ts or self._clock()),
+            "level": level,
+            "type": event_type,
+            "message": message,
+        }
+        if symbol is not None:
+            event["symbol"] = symbol
+        if timeframe is not None:
+            event["timeframe"] = timeframe
+        if signal_id is not None:
+            event["signal_id"] = signal_id
+        if data is not None:
+            event["data"] = data
+        validate_document("event", event)
+
+        with self._lock:
+            self._events.append(event)
+            subscribers = list(self._subscribers.values())
+
+        if self._storage is not None:
+            try:
+                self._storage.append_event(event)
+            except OSError:
+                pass
+
+        for loop, queue in subscribers:
+            try:
+                loop.call_soon_threadsafe(_safe_put, queue, event)
+            except RuntimeError:
+                # Loop sudah ditutup (client SSE berhenti); biarkan subscriber dibersihkan sendiri.
+                pass
+        return event
+
+    def history(
+        self,
+        *,
+        limit: int = 500,
+        level: str | None = None,
+        event_type: str | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            items = list(self._events)
+        if level:
+            items = [e for e in items if e["level"] == level]
+        if event_type:
+            items = [e for e in items if e["type"] == event_type]
+        if query:
+            needle = query.lower()
+            items = [e for e in items if needle in e["message"].lower() or needle in e["type"].lower()]
+        return items[-limit:]
+
+    def subscribe(self) -> tuple[int, asyncio.Queue]:
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
+        with self._lock:
+            sub_id = self._next_sub_id
+            self._next_sub_id += 1
+            self._subscribers[sub_id] = (loop, queue)
+        return sub_id, queue
+
+    def unsubscribe(self, sub_id: int) -> None:
+        with self._lock:
+            self._subscribers.pop(sub_id, None)
+
+    def subscriber_count(self) -> int:
+        with self._lock:
+            return len(self._subscribers)
+
+
+# --------------------------------------------------------------------- EaSession
+@dataclass
+class EaState:
+    online: bool = False
+    ea_version: str | None = None
+    chart_symbol: str | None = None
+    chart_timeframe: str | None = None
+    account_login_hash: str | None = None
+    last_handshake_utc: datetime | None = None
+    last_heartbeat_utc: datetime | None = None
+    last_snapshot_utc: datetime | None = None
+    last_ack_utc: datetime | None = None
+    handshake_count: int = 0
+    heartbeat_count: int = 0
+    snapshot_count: int = 0
+    ack_count: int = 0
+    last_heartbeat: dict[str, Any] | None = None
+    last_snapshot: dict[str, Any] | None = None
+    last_ack: dict[str, Any] | None = None
+
+
+class EaSession:
+    """Status koneksi EA Connector: handshake, heartbeat, snapshot, ACK, timeout."""
+
+    def __init__(
+        self,
+        *,
+        store: ConfigStore,
+        bus: EventBus,
+        storage: Storage,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self.store = store
+        self.bus = bus
+        self.storage = storage
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._state = EaState()
+
+    def _last_activity(self, state: EaState) -> datetime | None:
+        stamps = [
+            stamp
+            for stamp in (state.last_handshake_utc, state.last_heartbeat_utc, state.last_snapshot_utc)
+            if stamp is not None
+        ]
+        return max(stamps) if stamps else None
+
+    def _timeout_seconds(self) -> int:
+        return self.store.settings.ea.timeout_seconds
+
+    def _activate(self, state: EaState, now: datetime, source: str) -> None:
+        if not state.online:
+            state.online = True
+            self.bus.publish(
+                "INFO",
+                "ea.connected",
+                f"EA Connector connected via {source}: v{state.ea_version or 'unknown'} on "
+                f"{state.chart_symbol or '?'}/{state.chart_timeframe or '?'}.",
+            )
+
+    def handshake(self, payload: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
+        now = now or self._clock()
+        with self._lock:
+            state = self._state
+            state.ea_version = str(payload["ea_version"])
+            state.chart_symbol = str(payload["symbol"])
+            state.chart_timeframe = str(payload["timeframe"])
+            if payload.get("account_login_hash"):
+                state.account_login_hash = str(payload["account_login_hash"])
+            state.last_handshake_utc = now
+            state.handshake_count += 1
+            self._activate(state, now, "handshake")
+
+        settings = self.store.settings
+        active_symbol = settings.symbol.symbol
+        broker_symbol = f"{active_symbol}{settings.symbol.broker_suffix}"
+        chart_symbol = str(payload["symbol"]).upper()
+        return {
+            "heartbeat_seconds": settings.ea.heartbeat_seconds,
+            "snapshot_interval_seconds": settings.ea.snapshot_interval_seconds,
+            "active_symbol": active_symbol,
+            "active_timeframe": settings.symbol.timeframe,
+            "chart_symbol_match": chart_symbol in (active_symbol, broker_symbol),
+            "chart_timeframe_match": payload["timeframe"] == settings.symbol.timeframe,
+        }
+
+    def heartbeat(self, payload: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
+        now = now or self._clock()
+        with self._lock:
+            state = self._state
+            state.ea_version = str(payload.get("ea_version") or state.ea_version or "0.0.0")
+            state.chart_symbol = str(payload.get("symbol") or state.chart_symbol or "")
+            state.chart_timeframe = str(payload.get("timeframe") or state.chart_timeframe or "")
+            state.last_heartbeat_utc = now
+            state.heartbeat_count += 1
+            state.last_heartbeat = copy.deepcopy(payload)
+            self._activate(state, now, "heartbeat")
+        return {"online": True}
+
+    def snapshot(self, payload: dict[str, Any], now: datetime | None = None) -> None:
+        now = now or self._clock()
+        with self._lock:
+            state = self._state
+            state.last_snapshot_utc = now
+            state.snapshot_count += 1
+            state.last_snapshot = copy.deepcopy(payload)
+            self._activate(state, now, "snapshot")
+
+    def ack(self, payload: dict[str, Any], now: datetime | None = None) -> None:
+        now = now or self._clock()
+        with self._lock:
+            state = self._state
+            state.last_ack_utc = now
+            state.ack_count += 1
+            state.last_ack = copy.deepcopy(payload)
+
+    def is_online(self, now: datetime | None = None) -> bool:
+        now = now or self._clock()
+        with self._lock:
+            state = self._state
+            if not state.online:
+                return False
+            last = self._last_activity(state)
+            if last is None:
+                return False
+            return (now - last).total_seconds() <= self._timeout_seconds()
+
+    def tick(self, now: datetime | None = None) -> bool:
+        """Deteksi timeout heartbeat; True bila transisi online -> offline."""
+
+        now = now or self._clock()
+        with self._lock:
+            state = self._state
+            if not state.online:
+                return False
+            last = self._last_activity(state)
+            if last is None:
+                return False
+            elapsed = (now - last).total_seconds()
+            if elapsed > self._timeout_seconds():
+                state.online = False
+                self.bus.publish(
+                    "WARN",
+                    "ea.disconnected",
+                    f"EA Connector timed out after {elapsed:.1f}s without heartbeat/snapshot "
+                    f"(timeout {self._timeout_seconds()}s).",
+                )
+                return True
+        return False
+
+    def latest_snapshot(self) -> dict[str, Any] | None:
+        with self._lock:
+            snapshot = self._state.last_snapshot
+            return copy.deepcopy(snapshot) if snapshot is not None else None
+
+    def state_snapshot(self, now: datetime | None = None) -> dict[str, Any]:
+        now = now or self._clock()
+        with self._lock:
+            state = self._state
+            last = self._last_activity(state)
+            age = round((now - last).total_seconds(), 2) if last is not None else None
+            return {
+                "online": self.is_online(now),
+                "ea_version": state.ea_version,
+                "chart_symbol": state.chart_symbol,
+                "chart_timeframe": state.chart_timeframe,
+                "last_handshake_utc": format_utc(state.last_handshake_utc) if state.last_handshake_utc else None,
+                "last_heartbeat_utc": format_utc(state.last_heartbeat_utc) if state.last_heartbeat_utc else None,
+                "last_snapshot_utc": format_utc(state.last_snapshot_utc) if state.last_snapshot_utc else None,
+                "last_ack_utc": format_utc(state.last_ack_utc) if state.last_ack_utc else None,
+                "last_activity_age_seconds": age,
+                "handshake_count": state.handshake_count,
+                "heartbeat_count": state.heartbeat_count,
+                "snapshot_count": state.snapshot_count,
+                "ack_count": state.ack_count,
+                "timeout_seconds": self._timeout_seconds(),
+            }
+
+
+# ------------------------------------------------------------------ market hours
+SessionTuple = tuple[int, int, int]
+
+
+def resolve_sessions(
+    store: ConfigStore,
+    snapshot: dict[str, Any] | None,
+    symbol: str,
+    broker_symbol: str,
+) -> tuple[list[SessionTuple], str, int]:
+    """Pilih sesi trading: dari snapshot EA (bila simbol cocok) else fallback UTC.
+
+    Mengembalikan (windows, source, gmt_offset_minutes).
+    """
+
+    gmt_offset = 0
+    if snapshot is not None:
+        try:
+            snapshot_symbol = str(snapshot["symbol"]["name"])
+            gmt_offset = int(snapshot["terminal"]["gmt_offset_minutes"])
+        except (KeyError, TypeError, ValueError):
+            snapshot_symbol = ""
+            gmt_offset = 0
+        if snapshot_symbol in (symbol, broker_symbol):
+            windows: list[SessionTuple] = []
+            for item in snapshot["symbol"].get("sessions_trade", []):
+                try:
+                    windows.append((int(item["day"]), int(item["from_min"]), int(item["to_min"])))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            if windows:
+                return windows, "ea", gmt_offset
+
+    fallback = store.sessions_default()
+    return [(w.day, w.from_min, w.to_min) for w in fallback.sessions], "fallback", 0
+
+
+def is_market_open(now_utc: datetime, windows: list[SessionTuple], gmt_offset_minutes: int = 0) -> bool:
+    """True bila waktu broker berada di dalam salah satu window sesi trading."""
+
+    local = now_utc.astimezone(timezone.utc) + timedelta(minutes=gmt_offset_minutes)
+    mql_day = (local.weekday() + 1) % 7  # Python Senin=0..Minggu=6 -> MQL5 Minggu=0..Sabtu=6
+    minute_of_day = local.hour * 60 + local.minute
+    return any(day == mql_day and start <= minute_of_day <= end for day, start, end in windows)
+
+
+def pip_size_from_point(point: float, digits: int) -> float:
+    """1 pip = 10 point untuk simbol 2/3/5 digit; selain itu 1 pip = 1 point."""
+
+    return point * 10 if digits in (2, 3, 5) else point
+
+
+# ------------------------------------------------------------------- SignalEngine
+class SignalEngine:
+    """Engine inti Fase 0: gerbang status + sinyal stub + scheduler bar close."""
+
+    def __init__(
+        self,
+        *,
+        store: ConfigStore,
+        feed: DataFeed,
+        storage: Storage,
+        ea: EaSession,
+        bus: EventBus,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self.store = store
+        self.feed = feed
+        self.storage = storage
+        self.ea = ea
+        self.bus = bus
+        self._clock = clock
+
+        # Serialisasi compute (recompute API vs loop scheduler).
+        self._compute_lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._running = False
+        self._last_cycle_marker: datetime | None = None
+
+        self._last_signal: dict[str, Any] | None = None
+        self._last_status: str | None = None
+        self._last_cycle_utc: datetime | None = None
+        self._last_data_quality: dict[str, Any] | None = None
+        self._last_market: dict[str, Any] | None = None
+
+    # ------------------------------------------------------------- lifecycle
+    @property
+    def is_running(self) -> bool:
+        with self._state_lock:
+            return bool(self._running and self._thread is not None and self._thread.is_alive())
+
+    def start(self) -> bool:
+        with self._state_lock:
+            if self._running:
+                return False
+            self._stop_event = threading.Event()
+            stop_event = self._stop_event
+            self._running = True
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                args=(stop_event,),
+                name="predictive-engine-loop",
+                daemon=True,
+            )
+            self._thread.start()
+        self.bus.publish(
+            "INFO",
+            "engine.started",
+            f"Engine loop started (v{ENGINE_VERSION}, phase {PHASE}, feed={self.feed.name}).",
+        )
+        return True
+
+    def stop(self) -> bool:
+        with self._state_lock:
+            if not self._running:
+                return False
+            self._running = False
+            stop_event = self._stop_event
+            thread = self._thread
+        stop_event.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        self.bus.publish("INFO", "engine.stopped", "Engine loop stopped.")
+        return True
+
+    def _run_loop(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                now = self._clock()
+                self.ea.tick(now)
+                settings = self.store.settings
+                tf_seconds = tf_minutes(settings.symbol.timeframe) * 60
+                bar_close = floor_utc(now, tf_seconds)
+                trigger = bar_close + timedelta(seconds=tf_seconds + settings.general.settle_delay_seconds)
+                if now >= trigger and self._last_cycle_marker != bar_close:
+                    # Tandai lebih dulu agar bar yang error tidak diretry tiap 0.5 detik.
+                    self._last_cycle_marker = bar_close
+                    try:
+                        self.compute_once(now=now, trigger="scheduler")
+                    except Exception as exc:  # loop tidak boleh mati karena satu siklus gagal
+                        self.bus.publish(
+                            "ERROR",
+                            "error",
+                            f"Engine cycle failed for {settings.symbol.symbol}/{settings.symbol.timeframe}: "
+                            f"{type(exc).__name__}: {exc}",
+                        )
+            except Exception as exc:
+                self.bus.publish("ERROR", "error", f"Engine loop error: {type(exc).__name__}: {exc}")
+            stop_event.wait(timeout=0.5)
+
+    # --------------------------------------------------------------- accessors
+    def last_signal(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            return copy.deepcopy(self._last_signal) if self._last_signal is not None else None
+
+    def last_status(self) -> str | None:
+        with self._state_lock:
+            return self._last_status
+
+    def last_cycle_utc(self) -> datetime | None:
+        with self._state_lock:
+            return self._last_cycle_utc
+
+    def last_data_quality(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            return copy.deepcopy(self._last_data_quality) if self._last_data_quality is not None else None
+
+    def last_market(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            return copy.deepcopy(self._last_market) if self._last_market is not None else None
+
+    # ----------------------------------------------------------------- compute
+    def compute_once(self, now: datetime | None = None, trigger: str = "recompute") -> dict[str, Any]:
+        """Hitung satu sinyal stub untuk bar terakhir yang closed (deterministik).
+
+        trigger: "scheduler" | "recompute" (mempengaruhi event bar.closed saja).
+        """
+
+        with self._compute_lock:
+            started_perf = time.perf_counter()
+            now = (now or self._clock()).astimezone(timezone.utc)
+            settings = self.store.settings
+            template = self.store.registry.get(settings.strategy.template)
+            if template.baseline.type != "vol_regime_only":
+                raise RuntimeError(
+                    f"baseline '{template.baseline.type}' is not implemented in Phase 0"
+                )
+
+            symbol = settings.symbol.symbol
+            timeframe = settings.symbol.timeframe
+            tf_min = tf_minutes(timeframe)
+            tf_seconds = tf_min * 60
+            bar_close = floor_utc(now, tf_seconds)
+            bar_open = bar_close - timedelta(seconds=tf_seconds)
+            broker_symbol = f"{symbol}{settings.symbol.broker_suffix}"
+            risk = settings.risk
+            decision_cfg = settings.decision
+
+            ea_online = self.ea.is_online(now)
+            snapshot = self.ea.latest_snapshot()
+            windows, sessions_source, gmt_offset = resolve_sessions(self.store, snapshot, symbol, broker_symbol)
+            market_open = is_market_open(now, windows, gmt_offset)
+
+            # ---------------------------------------------------- data quality
+            connected = self.feed.is_connected()
+            bars_available = self.feed.bars_available(symbol, timeframe) if connected else 0
+            bars_required = settings.symbol.bars_required
+            last_bar: Bar | None = None
+            fresh = False
+            age_seconds = max(0.0, (now - bar_close).total_seconds())
+            if connected:
+                bars = self.feed.get_bars(symbol, timeframe, limit=bars_required)
+                if bars:
+                    last_bar = bars[-1]
+                    last_close = last_bar.open_time_utc + timedelta(seconds=tf_seconds)
+                    fresh = abs((last_close - bar_close).total_seconds()) <= 1.0 and age_seconds <= 2 * tf_seconds
+
+            spread_pips = float(self.feed.spread_pips(symbol))
+            if snapshot is not None and ea_online:
+                try:
+                    snap_sym = str(snapshot["symbol"]["name"])
+                    if snap_sym in (symbol, broker_symbol):
+                        digits = int(snapshot["symbol"]["digits"])
+                        point = float(snapshot["symbol"]["point"])
+                        pip = pip_size_from_point(point, digits)
+                        bid = float(snapshot["chart"]["bid"])
+                        ask = float(snapshot["chart"]["ask"])
+                        if pip > 0 and ask >= bid:
+                            spread_pips = (ask - bid) / pip
+                except (KeyError, TypeError, ValueError, ZeroDivisionError):
+                    pass
+            spread_pips = round(max(0.0, spread_pips), 2)
+            spread_ok = spread_pips <= risk.spread_max_pips
+
+            missing: list[str] = []
+            if not connected:
+                missing.append("mt5_disconnected")
+            if connected and bars_available < bars_required:
+                missing.append("bars_below_required")
+            if connected and not fresh:
+                missing.append("stale_bar")
+            if not ea_online:
+                missing.append("ea_offline")
+
+            # ---------------------------------------------------- status gating
+            status_reasons: list[str] = []
+            if not market_open:
+                status = "MARKET_CLOSED"
+                status_reasons.append(
+                    f"Market closed: {symbol} is outside its trading sessions at {format_utc(now)} UTC "
+                    f"({sessions_source} schedule, broker offset {format_offset(gmt_offset)})."
+                )
+            else:
+                insufficient: list[str] = []
+                if not connected:
+                    insufficient.append("MT5 data feed is not connected.")
+                if connected and bars_available < bars_required:
+                    insufficient.append(f"Only {bars_available} bars available; {bars_required} required.")
+                if connected and not fresh:
+                    insufficient.append(
+                        f"Latest closed bar is stale for {format_utc(bar_close)} UTC "
+                        f"(data age {age_seconds:.1f}s)."
+                    )
+                if not ea_online:
+                    insufficient.append("EA Connector is offline or its heartbeat/snapshot is stale.")
+                if insufficient:
+                    status = "INSUFFICIENT_DATA"
+                    status_reasons = insufficient
+                else:
+                    throttle: list[str] = []
+                    if not spread_ok:
+                        throttle.append(
+                            f"Spread {spread_pips:.2f} pips exceeds limit {risk.spread_max_pips:.2f} pips."
+                        )
+                    last_directional = self.storage.last_directional_bar_close(symbol, timeframe, template.id)
+                    if last_directional is not None and decision_cfg.cooldown_bars > 0:
+                        bars_since = (bar_close - last_directional).total_seconds() / tf_seconds
+                        if 0 <= bars_since < decision_cfg.cooldown_bars:
+                            remaining = int(decision_cfg.cooldown_bars - bars_since)
+                            throttle.append(
+                                f"Cooldown active: {remaining} bar(s) remaining after the last directional signal."
+                            )
+                    if throttle:
+                        status = "WAIT_THROTTLE"
+                        status_reasons = throttle
+                    else:
+                        status = "OK"
+                        status_reasons = ["All status gates passed."]
+
+            # ------------------------------------------- Phase 0 stub decision
+            probability = {"up": 0.5, "down": 0.5, "neutral": 0.0}
+            confidence = 0.0
+            trend_regime = "NEUTRAL"
+            direction = "UNCERTAIN"
+            decision = derive_decision(
+                status=status,
+                trend_regime=trend_regime,
+                direction=direction,
+                probability=probability,
+                confidence=confidence,
+                ev_net_pips=None,
+                risk_layer_allow=False,
+                theta_dir=decision_cfg.theta_dir,
+                theta_ev_pips=decision_cfg.theta_ev_pips,
+            )
+
+            if status == "OK":
+                reasons = [
+                    "Phase 0 sanity stub: the vol_regime_only template never emits a directional signal.",
+                    f"Probability is an uninformative base rate (up={probability['up']:.2f}, "
+                    f"down={probability['down']:.2f}); direction is UNCERTAIN.",
+                    f"Spread {spread_pips:.2f} pips is within the {risk.spread_max_pips:.2f} pips limit; "
+                    f"{bars_available} bars available (required {bars_required}).",
+                ]
+            else:
+                reasons = list(status_reasons) + [
+                    "No directional signal is emitted while the status gate is not OK."
+                ]
+
+            # ------------------------------------------------------- identity
+            bar_close_iso = format_utc(bar_close)
+            idempotency_key = (
+                f"{symbol}|{timeframe}|{bar_close_iso}|{template.id}@{template.version}|"
+                f"{PHASE0_MODEL_ID}@{PHASE0_MODEL_VERSION}"
+            )
+            id_hash = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:8]
+            signal_id = f"{symbol}-{timeframe}-{bar_close_iso}-{id_hash}"
+
+            horizon_bars = settings.symbol.horizon_bars
+            horizon_minutes = horizon_bars * tf_min
+            expires_at = bar_close + timedelta(minutes=horizon_minutes)
+            broker_time = (bar_close + timedelta(minutes=gmt_offset)).strftime("%Y-%m-%dT%H:%M:%S") + format_offset(gmt_offset)
+
+            last_bar_iso = format_utc(last_bar.open_time_utc) if last_bar is not None else "none"
+            identity = (
+                f"{symbol}|{timeframe}|bars={bars_available}|last_bar_open={last_bar_iso}|"
+                f"features={PHASE0_FEATURES_VERSION}"
+            )
+            data_hash = "sha256:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+            data_quality = {
+                "fresh": fresh,
+                "age_seconds": round(age_seconds, 3),
+                "bars_available": bars_available,
+                "bars_required": bars_required,
+                "missing": missing,
+                "spread_pips": spread_pips,
+                "spread_ok": spread_ok,
+                "ea_online": ea_online,
+            }
+
+            latency_ms = round((time.perf_counter() - started_perf) * 1000.0, 2)
+            signal_doc: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "id": signal_id,
+                "idempotency_key": idempotency_key,
+                "symbol": symbol,
+                "broker_symbol": broker_symbol,
+                "timeframe": timeframe,
+                "as_of_bar_open_utc": format_utc(bar_open),
+                "as_of_bar_close_utc": bar_close_iso,
+                "broker_time": broker_time,
+                "generated_utc": format_utc(now),
+                "horizon_bars": horizon_bars,
+                "horizon_minutes": horizon_minutes,
+                "expires_at_utc": format_utc(expires_at),
+                "preset": {
+                    "template_id": template.id,
+                    "template_version": template.version,
+                    "model_id": PHASE0_MODEL_ID,
+                    "model_version": PHASE0_MODEL_VERSION,
+                },
+                "status": decision.status,
+                "status_reasons": status_reasons,
+                "trend_regime": decision.trend_regime,
+                "direction": decision.direction,
+                "probability": decision.probability,
+                "confidence": decision.confidence,
+                "action": decision.action,
+                "action_label": decision.action_label,
+                "gate": decision.gate,
+                "expected_move": {"pips": 0.0, "atr_ratio": 0.0},
+                "ev_net": None,
+                "p_tp_before_sl": None,
+                "volatility": None,
+                "regime": None,
+                "trend": None,
+                "risk": None,
+                "data_quality": data_quality,
+                "reasons": reasons,
+                "data_hash": data_hash,
+                "diagnostics": {
+                    "latency_ms": latency_ms,
+                    "features_version": PHASE0_FEATURES_VERSION,
+                    "notes": ["phase_0_stub"],
+                },
+            }
+
+            # Engine tidak boleh pernah menulis sinyal yang melanggar kontrak.
+            validate_document("signal", signal_doc)
+            self.storage.write_signal(signal_doc)
+
+            # --------------------------------------------------- events + state
+            if trigger == "scheduler":
+                self.bus.publish(
+                    "INFO",
+                    "bar.closed",
+                    f"Closed bar {bar_open:%H:%M}-{bar_close:%H:%M} UTC processed for {symbol}/{timeframe}.",
+                    symbol=symbol,
+                    timeframe=timeframe,
+                )
+
+            with self._state_lock:
+                previous_status = self._last_status
+                self._last_signal = copy.deepcopy(signal_doc)
+                self._last_status = status
+                self._last_cycle_utc = now
+                self._last_data_quality = copy.deepcopy(data_quality)
+                self._last_market = {
+                    "open": market_open,
+                    "sessions_source": sessions_source,
+                    "gmt_offset_minutes": gmt_offset,
+                    "windows": len(windows),
+                }
+
+            if status != previous_status:
+                self.bus.publish(
+                    "INFO" if status == "OK" else "WARN",
+                    "status.changed",
+                    f"Status changed {previous_status or 'NONE'} -> {status}: {status_reasons[0]}",
+                    symbol=symbol,
+                    timeframe=timeframe,
+                )
+
+            self.bus.publish(
+                "INFO" if status == "OK" else "WARN",
+                "signal.published",
+                f"Signal {signal_id}: status={status} action_label={decision.action_label} "
+                f"gate={decision.gate} direction={direction} "
+                f"p_up={probability['up']:.2f} p_down={probability['down']:.2f}.",
+                symbol=symbol,
+                timeframe=timeframe,
+                signal_id=signal_id,
+            )
+            return signal_doc

@@ -1,0 +1,203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://predictive-engine.local/schemas/signal.schema.json",
+  "title": "PREDICTIVE ENGINE Signal v1.0",
+  "description": "Primary engine output. All labels are derived from the single Decision Object (blueprint section 7.2). Cross-field rules (probability sum, label derivation, reasons requirement) are enforced by core/contracts.py in addition to this schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "id", "idempotency_key", "symbol", "broker_symbol", "timeframe",
+    "as_of_bar_open_utc", "as_of_bar_close_utc", "broker_time", "generated_utc",
+    "horizon_bars", "horizon_minutes", "expires_at_utc", "preset",
+    "status", "status_reasons", "trend_regime", "direction", "probability", "confidence",
+    "action", "action_label", "gate", "expected_move", "ev_net", "p_tp_before_sl",
+    "volatility", "regime", "trend", "risk", "data_quality", "reasons", "data_hash",
+    "diagnostics"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Z0-9][A-Z0-9._#-]*-[A-Z0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z-[0-9a-f]{8}$"
+    },
+    "idempotency_key": { "type": "string", "minLength": 1 },
+    "symbol": { "$ref": "#/$defs/symbol" },
+    "broker_symbol": { "$ref": "#/$defs/symbol" },
+    "timeframe": { "$ref": "#/$defs/timeframe" },
+    "as_of_bar_open_utc": { "$ref": "#/$defs/utc_datetime" },
+    "as_of_bar_close_utc": { "$ref": "#/$defs/utc_datetime" },
+    "broker_time": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}$"
+    },
+    "generated_utc": { "$ref": "#/$defs/utc_datetime" },
+    "horizon_bars": { "type": "integer", "minimum": 1, "maximum": 64 },
+    "horizon_minutes": { "type": "integer", "minimum": 1 },
+    "expires_at_utc": { "$ref": "#/$defs/utc_datetime" },
+    "preset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["template_id", "template_version", "model_id", "model_version"],
+      "properties": {
+        "template_id": { "type": "string", "minLength": 1 },
+        "template_version": { "type": "string", "minLength": 1 },
+        "model_id": { "type": "string", "minLength": 1 },
+        "model_version": { "type": "string", "minLength": 1 }
+      }
+    },
+    "status": { "enum": ["OK", "WAIT_THROTTLE", "MARKET_CLOSED", "INSUFFICIENT_DATA"] },
+    "status_reasons": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "trend_regime": { "enum": ["BULLISH", "BEARISH", "NEUTRAL"] },
+    "direction": { "enum": ["UP", "DOWN", "UNCERTAIN"] },
+    "probability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["up", "down", "neutral"],
+      "properties": {
+        "up": { "type": "number", "minimum": 0, "maximum": 1 },
+        "down": { "type": "number", "minimum": 0, "maximum": 1 },
+        "neutral": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+    "action": { "enum": ["BUY", "SELL", "HOLD"] },
+    "action_label": { "enum": ["BUY", "SELL", "HOLD", "WAIT_THROTTLE", "MARKET_CLOSED", "INSUFFICIENT_DATA"] },
+    "gate": { "enum": ["LONG", "SHORT", "WAIT"] },
+    "expected_move": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pips", "atr_ratio"],
+      "properties": {
+        "pips": { "type": "number" },
+        "atr_ratio": { "type": "number", "minimum": 0 }
+      }
+    },
+    "ev_net": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["pips", "cost_pips", "gross_pips"],
+          "properties": {
+            "pips": { "type": "number" },
+            "cost_pips": { "type": "number", "minimum": 0 },
+            "gross_pips": { "type": "number" }
+          }
+        }
+      ]
+    },
+    "p_tp_before_sl": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+    "volatility": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["forecast_sigma_pips", "method", "annualized_pct", "horizon_bars"],
+          "properties": {
+            "forecast_sigma_pips": { "type": "number", "minimum": 0 },
+            "method": { "type": ["string", "null"] },
+            "annualized_pct": { "type": "number", "minimum": 0 },
+            "horizon_bars": { "type": "integer", "minimum": 1 }
+          }
+        }
+      ]
+    },
+    "regime": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["calm", "active", "stress", "label"],
+          "properties": {
+            "calm": { "type": "number", "minimum": 0, "maximum": 1 },
+            "active": { "type": "number", "minimum": 0, "maximum": 1 },
+            "stress": { "type": "number", "minimum": 0, "maximum": 1 },
+            "label": { "enum": ["calm", "active", "stress"] }
+          }
+        }
+      ]
+    },
+    "trend": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kalman_level", "kalman_slope_pips_per_bar", "z_score"],
+          "properties": {
+            "kalman_level": { "type": "number" },
+            "kalman_slope_pips_per_bar": { "type": "number" },
+            "z_score": { "type": "number" }
+          }
+        }
+      ]
+    },
+    "risk": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "suggested_lot", "risk_pct", "stop_distance_pips", "take_profit_pips",
+            "p_drawdown_breach", "expected_shortfall_pips"
+          ],
+          "properties": {
+            "suggested_lot": { "type": "number", "minimum": 0 },
+            "risk_pct": { "type": "number", "minimum": 0 },
+            "stop_distance_pips": { "type": "number", "minimum": 0 },
+            "take_profit_pips": { "type": "number", "minimum": 0 },
+            "p_drawdown_breach": { "type": "number", "minimum": 0, "maximum": 1 },
+            "expected_shortfall_pips": { "type": "number", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "data_quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fresh", "age_seconds", "bars_available", "bars_required", "missing",
+        "spread_pips", "spread_ok", "ea_online"
+      ],
+      "properties": {
+        "fresh": { "type": "boolean" },
+        "age_seconds": { "type": "number", "minimum": 0 },
+        "bars_available": { "type": "integer", "minimum": 0 },
+        "bars_required": { "type": "integer", "minimum": 1 },
+        "missing": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "spread_pips": { "type": "number", "minimum": 0 },
+        "spread_ok": { "type": "boolean" },
+        "ea_online": { "type": "boolean" }
+      }
+    },
+    "reasons": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "data_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "diagnostics": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["latency_ms", "features_version", "notes"],
+          "properties": {
+            "latency_ms": { "type": "number", "minimum": 0 },
+            "features_version": { "type": "string" },
+            "notes": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "symbol": { "type": "string", "pattern": "^[A-Z0-9][A-Z0-9._#-]{1,31}$" },
+    "timeframe": { "enum": ["M5", "M15", "M30", "H1", "H4", "D1"] },
+    "utc_datetime": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    }
+  }
+}

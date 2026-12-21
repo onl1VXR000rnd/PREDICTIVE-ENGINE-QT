@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://predictive-engine.local/schemas/broker_profile.schema.json",
+  "title": "PREDICTIVE ENGINE Broker Profile v1.0",
+  "description": "Broker profile built from EA snapshots plus engine measurements, with manual overrides winning over automatic values. Phase 0 defines the contract only; population happens in Phase 1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "updated_utc", "broker_company", "terminal_build", "account",
+    "gmt_offset_minutes", "dst_active", "symbol", "spread", "commission",
+    "history_quality", "overrides"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "updated_utc": { "$ref": "#/$defs/utc_datetime" },
+    "broker_company": { "type": "string" },
+    "terminal_build": { "type": "integer", "minimum": 0 },
+    "account": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["currency", "leverage", "trade_mode"],
+      "properties": {
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+        "leverage": { "type": "integer", "minimum": 1 },
+        "trade_mode": { "enum": ["demo", "contest", "real", "unknown"] }
+      }
+    },
+    "gmt_offset_minutes": { "type": "integer", "minimum": -720, "maximum": 840 },
+    "dst_active": { "type": "boolean" },
+    "symbol": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "active_symbol", "broker_name", "digits", "point", "contract_size",
+        "tick_size", "tick_value", "swap_long", "swap_short", "stops_level_points",
+        "freeze_level_points", "sessions_source", "sessions_trade"
+      ],
+      "properties": {
+        "active_symbol": { "$ref": "#/$defs/symbol" },
+        "broker_name": { "type": "string", "minLength": 1 },
+        "digits": { "type": "integer", "minimum": 0, "maximum": 10 },
+        "point": { "type": "number", "exclusiveMinimum": 0 },
+        "contract_size": { "type": "number", "exclusiveMinimum": 0 },
+        "tick_size": { "type": "number", "exclusiveMinimum": 0 },
+        "tick_value": { "type": "number" },
+        "swap_long": { "type": "number" },
+        "swap_short": { "type": "number" },
+        "stops_level_points": { "type": "integer", "minimum": 0 },
+        "freeze_level_points": { "type": "integer", "minimum": 0 },
+        "sessions_source": { "enum": ["ea", "fallback"] },
+        "sessions_trade": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["day", "from_min", "to_min"],
+            "properties": {
+              "day": { "type": "integer", "minimum": 0, "maximum": 6 },
+              "from_min": { "type": "integer", "minimum": 0, "maximum": 1439 },
+              "to_min": { "type": "integer", "minimum": 0, "maximum": 1439 }
+            }
+          }
+        }
+      }
+    },
+    "spread": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["median_pips", "p95_pips", "window_days", "samples"],
+      "properties": {
+        "median_pips": { "type": ["number", "null"], "minimum": 0 },
+        "p95_pips": { "type": ["number", "null"], "minimum": 0 },
+        "window_days": { "type": "integer", "minimum": 1 },
+        "samples": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "commission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["per_lot_round_turn", "status", "source"],
+      "properties": {
+        "per_lot_round_turn": { "type": ["number", "null"], "minimum": 0 },
+        "status": { "enum": ["unknown", "estimated", "manual"] },
+        "source": { "enum": ["no_deal_history", "deal_history", "manual_override"] }
+      }
+    },
+    "history_quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bars", "gaps", "duplicates", "first_bar_utc", "last_bar_utc", "coverage_pct"],
+      "properties": {
+        "bars": { "type": "integer", "minimum": 0 },
+        "gaps": { "type": "integer", "minimum": 0 },
+        "duplicates": { "type": "integer", "minimum": 0 },
+        "first_bar_utc": { "type": ["string", "null"] },
+        "last_bar_utc": { "type": ["string", "null"] },
+        "coverage_pct": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "overrides": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["commission_per_lot_round_turn"],
+      "properties": {
+        "commission_per_lot_round_turn": { "type": ["number", "null"], "minimum": 0 }
+      }
+    }
+  },
+  "$defs": {
+    "symbol": { "type": "string", "pattern": "^[A-Z0-9][A-Z0-9._#-]{1,31}$" },
+    "utc_datetime": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    }
+  }
+}

@@ -1,0 +1,274 @@
+"""API smoke tests: health, status, signal, EA flow, settings, logs, SSE."""
+
+from __future__ import annotations
+
+import json
+
+from conftest import connect_ea, make_handshake, make_heartbeat, make_snapshot
+from core.contracts import validate_document
+
+
+def test_health(client):
+    r = client.get("/api/v1/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "ok"
+    assert body["phase"] == 0
+    assert body["schema_version"] == "1.0.0"
+    assert body["service"] == "PREDICTIVE ENGINE"
+
+
+def test_initial_status_has_ea_offline_and_no_signal(client):
+    r = client.get("/api/v1/status")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["engine"]["running"] is False
+    assert body["ea"]["online"] is False
+    assert body["signal"] is None
+    assert body["data_quality"] is None
+    assert body["active"]["symbol"] == "XAUUSD"
+    assert body["active"]["timeframe"] == "M15"
+    assert body["active"]["template_id"] == "vol_regime_only"
+
+
+def test_signal_is_404_no_signal_before_first_compute(client):
+    r = client.get("/api/v1/signal")
+    assert r.status_code == 404
+    assert r.json()["error"]["code"] == "NO_SIGNAL"
+    r = client.get("/api/v1/signals")
+    assert r.status_code == 200
+    assert r.json()["total"] == 0
+
+
+def test_recompute_without_ea_gives_insufficient_data(client):
+    r = client.post("/api/v1/engine/recompute")
+    assert r.status_code == 200, r.text
+    doc = r.json()
+    validate_document("signal", doc)
+    assert doc["status"] == "INSUFFICIENT_DATA"
+    assert doc["action_label"] == "INSUFFICIENT_DATA"
+    assert doc["gate"] == "WAIT"
+    assert doc["direction"] == "UNCERTAIN"
+    assert doc["status_reasons"]
+    assert "ea_offline" in doc["data_quality"]["missing"]
+
+    r = client.get("/api/v1/signal?symbol=EURUSD&timeframe=M15")
+    assert r.status_code == 409
+    assert r.json()["error"]["code"] == "SYMBOL_MISMATCH"
+
+
+def test_ea_handshake_heartbeat_snapshot_recompute_flow(client, feed):
+    hs = client.post("/api/v1/ea/handshake", json=make_handshake())
+    assert hs.status_code == 200, hs.text
+    body = hs.json()
+    assert body["accepted"] is True
+    assert body["chart_symbol_match"] is True
+    assert body["chart_timeframe_match"] is True
+
+    hb = client.post("/api/v1/ea/heartbeat", json=make_heartbeat())
+    assert hb.status_code == 200, hb.text
+    assert hb.json()["online"] is True
+    assert hb.json()["request_snapshot"] is False
+
+    snap = client.post("/api/v1/ea/snapshot", json=make_snapshot())
+    assert snap.status_code == 200, snap.text
+    sbody = snap.json()
+    assert sbody["ok"] is True
+    assert sbody["snapshot_id"]
+    storage = client.app.state.storage
+    assert storage.snapshot_latest_path.is_file()
+
+    st = client.get("/api/v1/status").json()
+    assert st["ea"]["online"] is True
+    assert st["ea"]["ea_version"] == "1.0.0"
+
+    r = client.post("/api/v1/engine/recompute")
+    assert r.status_code == 200, r.text
+    doc = r.json()
+    validate_document("signal", doc)
+    assert doc["status"] == "OK"
+    assert doc["action_label"] == "HOLD"
+    assert doc["action"] == "HOLD"
+    assert doc["gate"] == "WAIT"
+    assert doc["direction"] == "UNCERTAIN"
+    assert doc["trend_regime"] == "NEUTRAL"
+    assert doc["probability"] == {"up": 0.5, "down": 0.5, "neutral": 0.0}
+    assert doc["confidence"] == 0.0
+    assert len(doc["reasons"]) >= 1
+    assert doc["preset"]["model_id"] == "stub_rule"
+
+    same = client.get("/api/v1/signal?symbol=XAUUSD&timeframe=M15")
+    assert same.status_code == 200
+    assert same.json()["id"] == doc["id"]
+    broker_alias = client.get(f"/api/v1/signal?symbol={doc['broker_symbol']}&timeframe=M15")
+    assert broker_alias.status_code == 200
+
+    listed = client.get("/api/v1/signals").json()
+    assert listed["total"] == 1
+    assert listed["items"][0]["id"] == doc["id"]
+    assert listed["items"][0]["action_label"] == "HOLD"
+
+    by_id = client.get(f"/api/v1/signals/{doc['id']}")
+    assert by_id.status_code == 200
+    assert by_id.json()["id"] == doc["id"]
+    assert client.get("/api/v1/signals/does-not-exist").status_code == 404
+
+    # Recompute pada bar yang sama idempoten: log tetap 1 baris.
+    r2 = client.post("/api/v1/engine/recompute")
+    assert r2.status_code == 200
+    assert r2.json()["id"] == doc["id"]
+    assert r2.json()["data_hash"] == doc["data_hash"]
+    lines = [ln for ln in storage.signal_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 1
+    latest = storage.signals_latest_dir / "XAUUSD_M15.json"
+    assert json.loads(latest.read_text(encoding="utf-8"))["id"] == doc["id"]
+
+    # filter list
+    assert client.get("/api/v1/signals?action_label=HOLD").json()["total"] == 1
+    assert client.get("/api/v1/signals?action_label=BUY").json()["total"] == 0
+    assert client.get("/api/v1/signals?status=OK&symbol=XAUUSD").json()["total"] == 1
+
+
+def test_ea_signal_ack_is_stored(client):
+    connect_ea(client)
+    doc = client.post("/api/v1/engine/recompute").json()
+    r = client.post(
+        "/api/v1/ea/signal-ack",
+        json={
+            "idempotency_key": doc["idempotency_key"],
+            "signal_id": doc["id"],
+            "status": "displayed",
+            "sent_utc": "2026-12-16T14:15:04Z",
+        },
+    )
+    assert r.status_code == 200, r.text
+    assert client.app.state.storage.acks_path.is_file()
+    acks = client.app.state.storage.acks_path.read_text(encoding="utf-8").splitlines()
+    assert len(acks) == 1
+
+
+def test_invalid_snapshot_is_422_validation_error(client):
+    snap = make_snapshot()
+    snap["account"]["login_hash"] = "not-a-hash"
+    r = client.post("/api/v1/ea/snapshot", json=snap)
+    assert r.status_code == 422
+    body = r.json()
+    assert body["error"]["code"] == "VALIDATION_ERROR"
+    assert any("login_hash" in key for key in (body["error"].get("fields") or {}))
+
+
+def test_heartbeat_ask_below_bid_is_rejected(client):
+    r = client.post("/api/v1/ea/heartbeat", json=make_heartbeat(bid=2650.5, ask=2650.1))
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+def test_settings_get_put_and_validation(client):
+    r = client.get("/api/v1/settings")
+    assert r.status_code == 200
+    body = r.json()
+    assert "general.port" in body["read_only_fields"]
+    settings = body["settings"]
+
+    bad = json.loads(json.dumps(settings))
+    bad["risk"]["risk_pct"] = 999
+    r = client.put("/api/v1/settings", json=bad)
+    assert r.status_code == 422
+    err = r.json()["error"]
+    assert err["code"] == "VALIDATION_ERROR"
+    assert "risk.risk_pct" in err["fields"]
+
+    bad_port = json.loads(json.dumps(settings))
+    bad_port["general"]["port"] = 9000
+    r = client.put("/api/v1/settings", json=bad_port)
+    assert r.status_code == 422
+    assert "general.port" in r.json()["error"]["fields"]
+
+    good = json.loads(json.dumps(settings))
+    good["risk"]["risk_pct"] = 0.75
+    r = client.put("/api/v1/settings", json=good)
+    assert r.status_code == 200, r.text
+    payload = r.json()
+    assert payload["settings"]["risk"]["risk_pct"] == 0.75
+    assert {"path": "risk.risk_pct", "old": 0.5, "new": 0.75} in payload["diff"]
+
+    r = client.put("/api/v1/settings", content=b"{not json", headers={"Content-Type": "application/json"})
+    assert r.status_code == 400
+    assert r.json()["error"]["code"] == "INVALID_JSON"
+
+
+def test_templates_and_ea_config_endpoints(client):
+    r = client.get("/api/v1/templates")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["active"] == "vol_regime_only"
+    entry = next(t for t in body["templates"] if t["id"] == "vol_regime_only")
+    assert entry["valid"] is True
+
+    r = client.get("/api/v1/ea/config")
+    assert r.status_code == 200
+    cfg = r.json()
+    assert cfg["schema_version"] == "1.0.0"
+    assert isinstance(cfg["indicators"], list)
+    assert cfg["heartbeat_seconds"] == 5
+    assert cfg["snapshot_interval_seconds"] == 60
+
+
+def test_logs_engine_start_stop_and_events(client):
+    r = client.post("/api/v1/engine/start")
+    assert r.status_code == 200
+    assert r.json()["running"] is True
+    r = client.post("/api/v1/engine/start")
+    assert r.json()["changed"] is False
+    r = client.post("/api/v1/engine/stop")
+    assert r.status_code == 200
+    assert r.json()["running"] is False
+    r = client.post("/api/v1/engine/stop")
+    assert r.json()["changed"] is False
+
+    connect_ea(client)
+    client.post("/api/v1/engine/recompute")
+    logs = client.get("/api/v1/logs?limit=100").json()
+    assert logs["count"] >= 1
+    types = {e["type"] for e in logs["events"]}
+    assert "signal.published" in types
+    assert "ea.connected" in types
+    only_warn_errors = client.get("/api/v1/logs?level=ERROR").json()
+    assert all(e["level"] == "ERROR" for e in only_warn_errors["events"])
+    assert client.get("/api/v1/logs?level=NOPE").status_code == 422
+
+
+def test_shutdown_calls_callback(tmp_path, store, feed):
+    from fastapi.testclient import TestClient
+
+    from core.server import create_app
+
+    called = {"n": 0}
+
+    def cb():
+        called["n"] += 1
+
+    app = create_app(store=store, feed=feed, data_dir=tmp_path / "data", clock=feed.clock, shutdown_callback=cb)
+    with TestClient(app) as c:
+        r = c.post("/api/v1/engine/shutdown")
+        assert r.status_code == 200
+        assert r.json() == {"shutting_down": True}
+        assert called["n"] == 1
+
+
+def test_sse_stream_sends_connected_comment(client):
+    with client.stream("GET", "/events") as response:
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        lines = response.iter_lines()
+        first = next(lines)
+        assert first == ": connected"
+
+
+def test_webui_index_served(client):
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "PREDICTIVE ENGINE" in r.text
+    assert r.headers.get("cache-control") == "no-cache"
+    assert client.get("/app.js").status_code == 200
+    assert client.get("/styles.css").status_code == 200

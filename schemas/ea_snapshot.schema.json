@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://predictive-engine.local/schemas/ea_snapshot.schema.json",
+  "title": "PREDICTIVE ENGINE EA Snapshot v1.0",
+  "description": "Observation payload pushed by the EA Connector. Never contains account login or passwords; login_hash is SHA-256 only.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "ea_version", "sent_utc", "terminal", "account", "symbol",
+    "chart", "indicators", "positions", "commission_estimate"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0.0" },
+    "ea_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+    "sent_utc": { "$ref": "#/$defs/utc_datetime" },
+    "terminal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "company", "name", "build", "language", "connected", "trade_allowed",
+        "server_time", "gmt_offset_minutes", "dst_active"
+      ],
+      "properties": {
+        "company": { "type": "string" },
+        "name": { "type": "string" },
+        "build": { "type": "integer", "minimum": 0 },
+        "language": { "type": "string" },
+        "connected": { "type": "boolean" },
+        "trade_allowed": { "type": "boolean" },
+        "server_time": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}$" },
+        "gmt_offset_minutes": { "type": "integer", "minimum": -720, "maximum": 840 },
+        "dst_active": { "type": "boolean" }
+      }
+    },
+    "account": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "login_hash", "trade_mode", "currency", "leverage", "balance", "equity",
+        "margin", "free_margin", "margin_level", "profit", "positions_count",
+        "orders_count", "drawdown_pct"
+      ],
+      "properties": {
+        "login_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "trade_mode": { "enum": ["demo", "contest", "real", "unknown"] },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+        "leverage": { "type": "integer", "minimum": 1 },
+        "balance": { "type": "number" },
+        "equity": { "type": "number" },
+        "margin": { "type": "number", "minimum": 0 },
+        "free_margin": { "type": "number" },
+        "margin_level": { "type": "number", "minimum": 0 },
+        "profit": { "type": "number" },
+        "positions_count": { "type": "integer", "minimum": 0 },
+        "orders_count": { "type": "integer", "minimum": 0 },
+        "drawdown_pct": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "symbol": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name", "path", "digits", "point", "tick_size", "tick_value", "contract_size",
+        "spread_points", "spread_float", "swap_long", "swap_short", "swap_mode",
+        "stops_level_points", "freeze_level_points", "trade_mode", "sessions_trade"
+      ],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "path": { "type": "string" },
+        "digits": { "type": "integer", "minimum": 0, "maximum": 10 },
+        "point": { "type": "number", "exclusiveMinimum": 0 },
+        "tick_size": { "type": "number", "exclusiveMinimum": 0 },
+        "tick_value": { "type": "number" },
+        "contract_size": { "type": "number", "exclusiveMinimum": 0 },
+        "spread_points": { "type": "integer", "minimum": 0 },
+        "spread_float": { "type": "boolean" },
+        "swap_long": { "type": "number" },
+        "swap_short": { "type": "number" },
+        "swap_mode": { "enum": ["disabled", "points", "base_currency", "margin_currency", "unknown"] },
+        "stops_level_points": { "type": "integer", "minimum": 0 },
+        "freeze_level_points": { "type": "integer", "minimum": 0 },
+        "trade_mode": { "enum": ["disabled", "long_only", "short_only", "close_only", "full"] },
+        "sessions_trade": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["day", "from_min", "to_min"],
+            "properties": {
+              "day": { "type": "integer", "minimum": 0, "maximum": 6 },
+              "from_min": { "type": "integer", "minimum": 0, "maximum": 1439 },
+              "to_min": { "type": "integer", "minimum": 0, "maximum": 1439 }
+            }
+          }
+        }
+      }
+    },
+    "chart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["timeframe", "bid", "ask", "bar_open_utc", "current_bar"],
+      "properties": {
+        "timeframe": { "enum": ["M5", "M15", "M30", "H1", "H4", "D1"] },
+        "bid": { "type": "number", "exclusiveMinimum": 0 },
+        "ask": { "type": "number", "exclusiveMinimum": 0 },
+        "bar_open_utc": { "$ref": "#/$defs/utc_datetime" },
+        "current_bar": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["o", "h", "l", "c", "tick_volume", "spread"],
+          "properties": {
+            "o": { "type": "number" },
+            "h": { "type": "number" },
+            "l": { "type": "number" },
+            "c": { "type": "number" },
+            "tick_volume": { "type": "integer", "minimum": 0 },
+            "spread": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "indicators": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "id", "timeframe", "buffer", "t", "v"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "id": { "type": "string", "minLength": 1 },
+          "timeframe": { "enum": ["M5", "M15", "M30", "H1", "H4", "D1"] },
+          "buffer": { "type": "integer", "minimum": 0 },
+          "t": { "$ref": "#/$defs/utc_datetime" },
+          "v": { "type": "number" }
+        }
+      }
+    },
+    "positions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ticket", "symbol", "type", "volume", "open_price", "open_time_utc",
+          "sl", "tp", "price_current", "profit", "swap"
+        ],
+        "properties": {
+          "ticket": { "type": "integer", "minimum": 0 },
+          "symbol": { "type": "string", "minLength": 1 },
+          "type": { "enum": ["buy", "sell"] },
+          "volume": { "type": "number", "exclusiveMinimum": 0 },
+          "open_price": { "type": "number" },
+          "open_time_utc": { "$ref": "#/$defs/utc_datetime" },
+          "sl": { "type": "number" },
+          "tp": { "type": "number" },
+          "price_current": { "type": "number" },
+          "profit": { "type": "number" },
+          "swap": { "type": "number" }
+        }
+      }
+    },
+    "commission_estimate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["known", "per_lot_round_turn", "source"],
+      "properties": {
+        "known": { "type": "boolean" },
+        "per_lot_round_turn": { "type": ["number", "null"], "minimum": 0 },
+        "source": { "enum": ["deal_history", "manual_override", "no_deal_history"] }
+      }
+    }
+  },
+  "$defs": {
+    "utc_datetime": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    }
+  }
+}

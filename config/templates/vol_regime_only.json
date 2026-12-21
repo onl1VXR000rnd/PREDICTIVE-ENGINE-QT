@@ -1,0 +1,44 @@
+{
+  "id": "vol_regime_only",
+  "version": "1.0.0",
+  "name": "Volatility Regime Only",
+  "description": "Sanity template: never emits a directional signal. Reports volatility, regime and trend context only, so the full pipeline (data -> JSON -> EA -> WebUI) can be verified without any directional edge claim.",
+  "default_symbol": "XAUUSD",
+  "default_timeframe": "M15",
+  "horizon_bars": 4,
+  "baseline": {
+    "type": "vol_regime_only",
+    "params": {}
+  },
+  "labeling": {
+    "k_tp": 1.5,
+    "k_sl": 1.0,
+    "barrier_atr": 14,
+    "cost_model": "spread_plus_commission"
+  },
+  "ml": {
+    "enabled": false,
+    "model": null,
+    "calibration": null,
+    "min_train_bars": 5000
+  },
+  "decision": {
+    "theta_dir": 0.55,
+    "theta_margin": 0.05,
+    "theta_ev_pips": 0.0,
+    "cooldown_bars": 4
+  },
+  "risk": {
+    "risk_pct": 0.5,
+    "max_daily_dd_pct": 2.0,
+    "max_positions": 1,
+    "spread_max_pips": 4.0,
+    "vol_min_ratio": 0.5,
+    "vol_max_ratio": 3.0
+  },
+  "features": {
+    "include_ea_indicators": [],
+    "include_regime": true
+  },
+  "status": "candidate"
+}
