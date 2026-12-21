@@ -1,6 +1,9 @@
-# PREDICTIVE ENGINE - pinned dependencies (Phase 0)
+# PREDICTIVE ENGINE - pinned dependencies (Phase 1 - L0 Automated Data)
 # Tested on Python 3.13.3 (Windows x64 / Linux). Install with:  pip install -r requirements.txt
-# MetaTrader5 (Windows only) is added in Phase 1 and is intentionally absent here.
+# MetaTrader5 (Windows only) is optional at runtime: install it on Windows with
+#   pip install MetaTrader5
+# The engine uses --feed mt5 only when that package is present; otherwise --feed auto
+# falls back to the deterministic fixture feed.
 
 fastapi==0.168.3
 uvicorn==0.58.0
@@ -10,6 +13,8 @@ jsonschema==4.26.0
 httpx==0.29.0
 numpy==2.5.5
 pandas==3.1.2
+duckdb==2.0.1
+pyarrow==27.0.0
 
 # Development / test only
 pytest==9.2.0

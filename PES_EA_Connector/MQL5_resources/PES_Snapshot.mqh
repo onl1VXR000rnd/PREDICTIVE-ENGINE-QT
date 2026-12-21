@@ -204,10 +204,16 @@ void PeAddIndicatorSpec(const string name,
 //--- Daftar indikator default tertanam (dipakai hanya bila GET /api/v1/ea/config gagal).
 void PeLoadDefaultIndicators(const string chartTf)
 {
-   PeAddIndicatorSpec("RSI", "rsi", chartTf, "rsi", 0, 14, 0, 0, 0, 0);
-   PeAddIndicatorSpec("ATR", "atr", chartTf, "atr", 0, 14, 0, 0, 0, 0);
-   PeAddIndicatorSpec("EMA", "ema", chartTf, "ema", 0, 50, 0, 0, 0, 0);
-   PeAddIndicatorSpec("SMA", "sma", chartTf, "sma", 0, 200, 0, 0, 0, 0);
+   PeAddIndicatorSpec("RSI(14)", "rsi", chartTf, "rsi", 0, 14, 0, 0, 0, 0);
+   PeAddIndicatorSpec("ATR(14)", "atr", chartTf, "atr", 0, 14, 0, 0, 0, 0);
+   PeAddIndicatorSpec("EMA(50)", "ema_50", chartTf, "ema", 0, 50, 0, 0, 0, 0);
+   PeAddIndicatorSpec("SMA(200)", "sma_200", chartTf, "sma", 0, 200, 0, 0, 0, 0);
+   PeAddIndicatorSpec("MACD(12,26,9) MAIN", "macd_main", chartTf, "macd", 0, 0, 12, 26, 9, 0);
+   PeAddIndicatorSpec("MACD(12,26,9) SIGNAL", "macd_signal", chartTf, "macd", 1, 0, 12, 26, 9, 0);
+   PeAddIndicatorSpec("Bollinger(20,2) UPPER", "bb_upper", chartTf, "bb", 1, 20, 0, 0, 0, 2.0);
+   PeAddIndicatorSpec("Bollinger(20,2) MIDDLE", "bb_middle", chartTf, "bb", 0, 20, 0, 0, 0, 2.0);
+   PeAddIndicatorSpec("Bollinger(20,2) LOWER", "bb_lower", chartTf, "bb", 2, 20, 0, 0, 0, 2.0);
+   PeAddIndicatorSpec("ADX(14)", "adx_14", chartTf, "adx", 0, 14, 0, 0, 0, 0);
 }
 
 //--- Inisialisasi indikator dari respons GET /api/v1/ea/config.

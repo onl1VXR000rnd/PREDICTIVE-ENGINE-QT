@@ -103,7 +103,11 @@ def test_ea_connector_files_and_contract_strings():
 
 def test_launcher_exists_and_supports_flags():
     src = (REPO_ROOT / "StartPredictiveEngine.py").read_text(encoding="utf-8")
-    for flag in ("--port", "--config-dir", "--data-dir", "--feed", "--no-browser"):
+    for flag in ("--config-dir", "--data-dir", "--feed", "--no-browser"):
         assert flag in src
-    assert "127.0.0.1" in src
+    # Port statis 8089: tidak ada flag --port dan tidak ada port shifting.
+    assert '"--port"' not in src
+    assert "MAX_PORT_ATTEMPTS" not in src
     assert "uvicorn" in src
+    config_src = (REPO_ROOT / "core" / "config.py").read_text(encoding="utf-8")
+    assert "port is locked to" in config_src

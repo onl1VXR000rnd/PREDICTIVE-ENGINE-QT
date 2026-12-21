@@ -7,9 +7,9 @@
 schema_version: "1.0.0"
 
 general:
-  # Port server (read-only di WebUI; ubah di sini atau --port). Jika terpakai,
-  # engine otomatis mencoba port berikutnya hingga +10.
-  port: 8000
+  # Port server statis (locked 127.0.0.1:8089). Tidak bergeser; jika terpakai
+  # launcher berhenti dengan pesan jelas.
+  port: 8089
   host: "127.0.0.1"          # lock: hanya loopback, tidak pernah expose
   settle_delay_seconds: 2    # jeda setelah bar close sebelum komputasi
   log_level: "INFO"          # DEBUG | INFO | WARNING | ERROR

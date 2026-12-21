@@ -28,6 +28,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from core import ENGINE_NAME, ENGINE_VERSION, PHASE, SCHEMA_VERSION
+from core.bar_store import BarStore
+from core.broker_profile import BrokerProfileError, BrokerProfileStore
 from core.config import REPO_ROOT, ConfigError, ConfigStore, SettingsValidationError
 from core.contracts import ContractError, format_utc, validate_document
 from core.data_feed import DataFeed, FixtureFeed
@@ -146,14 +148,25 @@ def create_app(
     settings = store.settings
     resolved_data_dir = Path(data_dir) if data_dir is not None else REPO_ROOT / settings.general.data_dir
     storage = Storage(resolved_data_dir)
+    bar_store = BarStore(resolved_data_dir)
     bus = EventBus(clock=clock, max_lines=settings.logging.max_lines, storage=storage)
     ea = EaSession(store=store, bus=bus, storage=storage, clock=clock)
-    engine = SignalEngine(store=store, feed=feed, storage=storage, ea=ea, bus=bus, clock=clock)
+    profile = BrokerProfileStore(store=store, bar_store=bar_store, clock=clock)
+    engine = SignalEngine(
+        store=store,
+        feed=feed,
+        storage=storage,
+        ea=ea,
+        bus=bus,
+        clock=clock,
+        bar_store=bar_store,
+        profile=profile,
+    )
 
     app = FastAPI(
         title=f"{ENGINE_NAME} API",
         version=ENGINE_VERSION,
-        description="Phase 0 API: health, status, settings, signal stub, EA connector, events.",
+        description="Phase 1 API: L0 automated data, broker profile, gating, EA connector, events.",
         docs_url="/api/docs",
         redoc_url=None,
         openapi_url="/api/openapi.json",
@@ -161,6 +174,8 @@ def create_app(
     app.state.store = store
     app.state.feed = feed
     app.state.storage = storage
+    app.state.bar_store = bar_store
+    app.state.profile = profile
     app.state.bus = bus
     app.state.ea = ea
     app.state.engine = engine
@@ -284,8 +299,30 @@ def create_app(
             "signal": signal_summary,
             "data_quality": engine.last_data_quality(),
             "market": engine.last_market(),
+            "history_quality": bar_store.stats(current.symbol.symbol, current.symbol.timeframe),
+            "sync": engine.last_sync(),
             "ea": ea.state_snapshot(now),
         }
+
+    # ------------------------------------------------------- broker & data L0
+    @app.get("/api/v1/broker/profile", tags=["data"])
+    def broker_profile() -> dict[str, Any]:
+        return engine.broker_profile(now=clock())
+
+    @app.put("/api/v1/broker/overrides", tags=["data"])
+    async def broker_overrides(request: Request) -> dict[str, Any]:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise ApiError(400, "INVALID_JSON", "Request body must be valid JSON.") from exc
+        try:
+            return engine.set_broker_overrides(payload, now=clock())
+        except BrokerProfileError as exc:
+            raise ApiError(422, "VALIDATION_ERROR", "Broker profile validation failed.", exc.fields) from exc
+
+    @app.get("/api/v1/data/quality", tags=["data"])
+    def data_quality() -> dict[str, Any]:
+        return engine.quality_summary(now=clock())
 
     # ------------------------------------------------------------------- signal
     @app.get("/api/v1/signal", tags=["signal"])
@@ -491,6 +528,7 @@ def create_app(
         now = clock()
         stored = storage.write_snapshot(payload, now=now)
         ea.snapshot(payload, now=now)
+        profile.record_snapshot(payload, now=now)
         current = store.settings
         return {
             "ok": True,

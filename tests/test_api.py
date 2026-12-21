@@ -13,7 +13,7 @@ def test_health(client):
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "ok"
-    assert body["phase"] == 0
+    assert body["phase"] == 1
     assert body["schema_version"] == "1.0.0"
     assert body["service"] == "PREDICTIVE ENGINE"
 

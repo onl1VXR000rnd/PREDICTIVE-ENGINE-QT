@@ -18,6 +18,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
 
+from core import HOST, PORT
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_DIR = REPO_ROOT / "config"
 
@@ -80,7 +82,7 @@ def _format_validation_errors(exc: ValidationError) -> dict[str, str]:
 class GeneralSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    port: int = Field(default=8000, ge=1024, le=65535)
+    port: int = Field(default=PORT, ge=1024, le=65535)
     # Lock keamanan: server hanya bind loopback.
     host: Literal["127.0.0.1"] = "127.0.0.1"
     settle_delay_seconds: int = Field(default=2, ge=0, le=30)
@@ -88,6 +90,13 @@ class GeneralSettings(BaseModel):
     open_browser_on_start: bool = True
     auto_start_engine: bool = True
     data_dir: str = Field(default="data", pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+    @field_validator("port")
+    @classmethod
+    def _port_is_locked(cls, value: int) -> int:
+        if value != PORT:
+            raise ValueError(f"port is locked to {PORT}")
+        return value
 
 
 class SymbolSettings(BaseModel):
@@ -484,7 +493,7 @@ class ConfigStore:
             if candidate.general.host != self._settings.general.host:
                 fields["general.host"] = "read-only; server is locked to 127.0.0.1"
             if candidate.general.port != self._settings.general.port:
-                fields["general.port"] = "read-only; edit config/settings.yaml or pass --port"
+                fields["general.port"] = f"read-only; server is locked to {HOST}:{PORT}"
 
             # Muat ulang daftar template agar template baru di disk langsung dikenali.
             self.registry.load()

@@ -127,6 +127,11 @@
     detailError: null,
     settingsSection: 'general',
     brokerLoaded: false,
+    profile: null,
+    profileError: null,
+    profileLoading: false,
+    quality: null,
+    qualityError: null,
     events: [],
     eventsPaused: false,
     logBuffer: [],
@@ -255,12 +260,20 @@
     $('sb-context').textContent = active.symbol
       ? active.symbol + ' (' + (active.broker_symbol || active.symbol) + ') \u00b7 ' + active.timeframe + ' \u00b7 ' + active.template_id
       : '-';
-    const bar = st.signal && st.signal.as_of_bar_close_utc ? shortTime(st.signal.as_of_bar_close_utc) + ' UTC' : '-';
-    $('sb-bar').textContent = bar;
+    const hq = st.history_quality || {};
+    const sync = st.sync || {};
+    const bar = st.signal && st.signal.as_of_bar_close_utc
+      ? shortTime(st.signal.as_of_bar_close_utc) + ' UTC'
+      : (hq.last_bar_utc ? shortTime(hq.last_bar_utc) + ' UTC' : '-');
+    $('sb-bar').textContent = 'Bar ' + bar;
     const eaAge = st.ea && st.ea.last_activity_age_seconds !== null && st.ea.last_activity_age_seconds !== undefined
       ? fmtNum(st.ea.last_activity_age_seconds, 1) + 's ago' : 'never';
     $('sb-ea').textContent = eaOnline ? 'EA ONLINE (' + eaAge + ')' : 'EA OFFLINE';
-    $('sb-feed').textContent = 'FEED ' + feedName;
+    const syncTxt = sync.mode && sync.mode !== 'none' ? ' · ' + String(sync.mode).toUpperCase() + ' +' + (sync.inserted || 0) : '';
+    $('sb-feed').textContent = 'FEED ' + feedName + syncTxt +
+      (hq.bars !== undefined ? ' · ' + hq.bars + ' bars' : '') +
+      (hq.gaps ? ' · gaps ' + hq.gaps : '') +
+      (hq.duplicates ? ' · dup ' + hq.duplicates : '');
     const ver = (st.service && st.service.version) || '-';
     const phase = (st.service && st.service.phase !== undefined) ? st.service.phase : 0;
     $('phase-badge').textContent = 'PHASE ' + phase;
@@ -434,8 +447,8 @@
     const meta = el.closest('.panel') ? el.closest('.panel').querySelector('.panel-meta') : null;
     if (meta && active.timeframe) meta.textContent = active.timeframe;
     el.innerHTML = plannedNote(
-      'Price chart arrives in Phase 1',
-      'Phase 0 runs on the deterministic FixtureFeed; candlestick rendering and the MT5 feed land in Phase 1.'
+      'Price chart arrives in Phase 2',
+      'Phase 1 stores closed candles per symbol/timeframe in Parquet + DuckDB (see Broker & Data); candlestick rendering arrives in Phase 2.'
     );
   }
 
@@ -549,6 +562,26 @@
     el.innerHTML = html;
   }
 
+  function historyQualityHtml(st) {
+    const hq = (st && st.history_quality) || {};
+    const sync = (st && st.sync) || {};
+    const active = (st && st.active) || {};
+    const syncText = sync.mode && sync.mode !== 'none'
+      ? sync.mode + ' · fetched ' + (sync.fetched || 0) + ' · inserted ' + (sync.inserted || 0) +
+        ' · dup ' + (sync.duplicates || 0) + (sync.error ? ' · error ' + sync.error : '')
+      : '-';
+    return '<p class="block-title" style="margin-top:var(--sp-3)">History (Parquet + DuckDB)</p>' + kvRows([
+      ['Series', (active.symbol || '-') + ' / ' + (active.timeframe || '-')],
+      ['Bars stored', hq.bars !== undefined ? String(hq.bars) : '-'],
+      ['Gaps', hq.gaps !== undefined ? String(hq.gaps) : '-'],
+      ['Duplicates', hq.duplicates !== undefined ? String(hq.duplicates) : '-'],
+      ['Coverage', hq.coverage_pct !== undefined ? fmtNum(hq.coverage_pct, 2) + '%' : '-'],
+      ['First bar', hq.first_bar_utc || '-'],
+      ['Last bar', hq.last_bar_utc || '-'],
+      ['Last sync', syncText],
+    ]);
+  }
+
   function renderQuality() {
     const el = $('ov-quality');
     const meta = $('ov-quality-meta');
@@ -556,7 +589,10 @@
     if (!el) return;
     const dq = (st && st.data_quality) || (state.signal && state.signal.data_quality) || null;
     const lastCycle = st && st.engine && st.engine.last_cycle_utc ? shortTime(st.engine.last_cycle_utc) + ' UTC' : '-';
-    if (meta) meta.textContent = dq ? 'Cycle ' + lastCycle : '-';
+    const hq = (st && st.history_quality) || {};
+    if (meta) meta.textContent = dq
+      ? 'Feed ' + String((st.active && st.active.feed) || '-').toUpperCase() + ' · ' + (hq.bars || 0) + ' bars · Cycle ' + lastCycle
+      : '-';
     const errorBanner = state.statusError && st
       ? banner('warn', 'Status refresh failed; showing last known state (' + errorText(state.statusError) + ').', 'overview-retry') : '';
     if (!dq) {
@@ -571,7 +607,7 @@
       el.innerHTML = stateBox('No gate evaluation yet', 'Press Recompute on the toolbar to run the first status-gate evaluation.');
       return;
     }
-    el.innerHTML = errorBanner + gateListHtml(dq, st && st.status);
+    el.innerHTML = errorBanner + gateListHtml(dq, st && st.status) + historyQualityHtml(st);
   }
 
   function gateListHtml(dq, sigStatus) {
@@ -882,7 +918,7 @@
   const SETTINGS_SECTIONS = {
     general: {
       title: 'General',
-      desc: 'Server bind, startup behaviour and runtime data location. Host and port are loopback-only and can be changed only in config/settings.yaml or with --port.',
+      desc: 'Server bind, startup behaviour and runtime data location. Host and port are locked to 127.0.0.1:8089 (static, never shifts).',
       keys: ['general'],
     },
     symbol: {
@@ -975,9 +1011,9 @@
     });
     let html = '<h3 class="settings-section-title">' + escapeHtml(section.title) + '</h3>' +
       '<p class="settings-section-desc">' + escapeHtml(section.desc) + '</p>';
-    html += banner('info', 'Phase 0 shows settings read-only. The interactive editor arrives in Phase 1; the active symbol, timeframe and template can be changed from the title bar.');
+    html += banner('info', 'Phase 1 shows settings read-only. The interactive editor arrives in Phase 2; the active symbol, timeframe and template can be changed from the title bar.');
     if (section.keys.indexOf('general') >= 0) {
-      html += '<p class="block-title">Read-only fields</p>' + kvRows([['general.host (locked)', '127.0.0.1'], ['general.port', 'editable in settings.yaml or --port']]);
+      html += '<p class="block-title">Read-only fields</p>' + kvRows([['general.host (locked)', '127.0.0.1'], ['general.port (locked)', '8089']]);
     }
     html += kvRows(rows);
     el.innerHTML = html;
@@ -986,25 +1022,65 @@
   // ------------------------------------------------------- Broker & Data tab
   async function refreshBroker() {
     state.brokerLoaded = true;
-    if (!state.status) {
-      renderBrokerLoading();
-      await loadStatus();
-    } else {
-      await loadStatus();
+    state.profileLoading = true;
+    if (!state.status) renderBrokerLoading();
+    const results = await Promise.all([
+      loadStatus(),
+      api('api/v1/broker/profile'),
+      api('api/v1/data/quality'),
+    ]);
+    state.profileLoading = false;
+    const prof = results[1];
+    if (prof && prof.ok) {
+      state.profile = prof.data;
+      state.profileError = null;
+    } else if (prof) {
+      state.profileError = prof.error;
     }
-    renderBrokerLoading();
+    const qual = results[2];
+    if (qual && qual.ok) {
+      state.quality = qual.data;
+      state.qualityError = null;
+    } else if (qual) {
+      state.qualityError = qual.error;
+    }
+    renderBroker();
+  }
+
+  async function saveCommissionOverride(reset) {
+    let value = null;
+    if (!reset) {
+      const input = $('profile-commission');
+      const raw = input ? input.value.trim() : '';
+      if (raw === '') {
+        showToast('Enter a commission value (>= 0) or press Reset to auto.', 'warn');
+        return;
+      }
+      value = Number(raw);
+      if (!isFinite(value) || value < 0) {
+        showToast('Commission must be a number >= 0.', 'error');
+        return;
+      }
+    }
+    const res = await api('api/v1/broker/overrides', {
+      method: 'PUT',
+      body: { commission_per_lot_round_turn: value },
+    });
+    if (!res.ok) {
+      const fields = res.error && res.error.fields ? Object.values(res.error.fields).join('; ') : '';
+      showToast('Override failed: ' + errorText(res.error) + (fields ? ' (' + fields + ')' : ''), 'error');
+      return;
+    }
+    state.profile = res.data;
+    state.profileError = null;
+    showToast(reset ? 'Commission override reset to auto.' : 'Commission override saved.', 'ok');
     renderBroker();
   }
 
   function renderBrokerLoading() {
-    if (state.status) return;
-    ['broker-ea', 'broker-sessions', 'broker-quality'].forEach((id) => {
+    ['broker-ea', 'broker-sessions', 'broker-quality', 'broker-profile', 'broker-spread', 'broker-contract'].forEach((id) => {
       const el = $(id);
       if (el) el.innerHTML = skeleton(5);
-    });
-    ['broker-profile', 'broker-spread', 'broker-contract'].forEach((id) => {
-      const el = $(id);
-      if (el) el.innerHTML = plannedNote('Arrives in Phase 1', 'Broker contract details are captured by the EA snapshot in Phase 1.');
     });
   }
 
@@ -1029,7 +1105,7 @@
       html += banner('warn', 'Status refresh failed; showing last known state (' + errorText(state.statusError) + ').', 'broker-retry');
     }
     if (!online) {
-      html += banner('info', 'Start PES_EA_Connector in MT5 on the active chart and allow WebRequest to http://127.0.0.1:8000 (Tools > Options > Expert Advisors).');
+      html += banner('info', 'Start PES_EA_Connector in MT5 on the active chart and allow WebRequest to http://127.0.0.1:8089 (Tools > Options > Expert Advisors).');
     }
     html += kvRows([
       ['State', online ? 'ONLINE' : 'OFFLINE'],
@@ -1065,21 +1141,105 @@
     }
 
     const qEl = $('broker-quality');
+    const qMeta = $('broker-quality-meta');
     if (qEl) {
       const dq = st.data_quality || (state.signal && state.signal.data_quality) || null;
+      const quality = state.quality || null;
+      const feedName = String((st.active && st.active.feed) || (quality && quality.feed) || '-').toUpperCase();
+      if (qMeta) qMeta.textContent = feedName + (quality && quality.connected ? ' · CONNECTED' : ' · OFFLINE');
+      let qHtml = '';
+      if (state.qualityError) {
+        qHtml += banner('warn', 'Data quality request failed: ' + errorText(state.qualityError), 'broker-retry');
+      }
       if (!dq) {
-        qEl.innerHTML = stateBox('No gate evaluation yet', 'Press Recompute to run the status-gate evaluation.');
+        qHtml += stateBox('No gate evaluation yet', 'Press Recompute to run the status-gate evaluation.');
       } else {
-        qEl.innerHTML = gateListHtml(dq, st.status);
+        qHtml += gateListHtml(dq, st.status);
+      }
+      qHtml += historyQualityHtml(quality || st);
+      qEl.innerHTML = qHtml;
+    }
+
+    const profile = state.profile;
+    const profileEl = $('broker-profile');
+    const profileMeta = $('broker-profile-meta');
+    if (profileEl) {
+      if (state.profileError && !profile) {
+        profileEl.innerHTML = banner('error', 'Broker profile request failed: ' + errorText(state.profileError), 'broker-retry');
+      } else if (!profile) {
+        profileEl.innerHTML = skeleton(5);
+      } else {
+        const acc = profile.account || {};
+        const sym = profile.symbol || {};
+        if (profileMeta) profileMeta.textContent = profile.broker_company ? 'AUTO + OVERRIDE' : 'DEFAULT (EA OFFLINE)';
+        const ov = profile.overrides || {};
+        const manual = ov.commission_per_lot_round_turn;
+        let pHtml = kvRows([
+          ['Broker company', profile.broker_company || '-'],
+          ['Terminal build', String(profile.terminal_build || 0)],
+          ['Account', (acc.currency || '-') + ' · leverage ' + (acc.leverage || '-') + ' · ' + (acc.trade_mode || '-')],
+          ['GMT offset', fmtOffset(profile.gmt_offset_minutes) + (profile.dst_active ? ' (DST)' : '')],
+          ['Active symbol', sym.active_symbol || '-'],
+          ['Broker symbol', sym.broker_name || '-'],
+          ['Sessions source', (sym.sessions_source || '-').toUpperCase()],
+          ['Sessions', Array.isArray(sym.sessions_trade)
+            ? sym.sessions_trade.map((w) => 'D' + w.day + ' ' + Math.floor(w.from_min / 60) + ':' + String(w.from_min % 60).padStart(2, '0') + '-' + Math.floor(w.to_min / 60) + ':' + String(w.to_min % 60).padStart(2, '0')).join(', ')
+            : '-'],
+          ['Commission (round turn)', profile.commission && profile.commission.per_lot_round_turn !== null && profile.commission.per_lot_round_turn !== undefined
+            ? fmtNum(profile.commission.per_lot_round_turn, 2) + ' / lot · ' + profile.commission.status
+            : 'unknown · ' + (profile.commission ? profile.commission.status : '-')],
+          ['Updated', profile.updated_utc || '-'],
+        ]);
+        pHtml += '<p class="block-title" style="margin-top:var(--sp-3)">Manual override · commission per lot round turn</p>' +
+          '<div class="inline-form">' +
+          '<label class="sr-only" for="profile-commission">Commission per lot round turn</label>' +
+          '<input class="input" id="profile-commission" type="number" min="0" step="0.01" placeholder="auto" value="' +
+          escapeHtml(manual !== null && manual !== undefined ? String(manual) : '') + '">' +
+          '<button class="btn btn-sm" type="button" data-action="profile-apply">Apply</button>' +
+          '<button class="btn btn-sm" type="button" data-action="profile-reset">Reset to auto</button>' +
+          '</div>' +
+          '<p class="settings-section-desc">Manual values are stored in config/broker_profile.json; reset sets the field back to AUTO.</p>';
+        profileEl.innerHTML = pHtml;
       }
     }
 
-    const profileEl = $('broker-profile');
-    if (profileEl) profileEl.innerHTML = plannedNote('Broker profile arrives in Phase 1', 'Contract size, tick value, swap and commission estimate are captured by the EA snapshot in Phase 1.');
     const spreadEl = $('broker-spread');
-    if (spreadEl) spreadEl.innerHTML = plannedNote('Spread statistics arrive in Phase 1', 'Median and p95 spread windows are computed once the MT5 feed is connected.');
+    if (spreadEl) {
+      if (!profile) {
+        spreadEl.innerHTML = skeleton(4);
+      } else {
+        const sp = profile.spread || {};
+        const sMeta = $('broker-spread-meta');
+        if (sMeta) sMeta.textContent = (sp.samples || 0) + ' samples';
+        spreadEl.innerHTML = kvRows([
+          ['Median spread', sp.median_pips !== null && sp.median_pips !== undefined ? fmtNum(sp.median_pips, 2) + ' pips' : '-'],
+          ['p95 spread', sp.p95_pips !== null && sp.p95_pips !== undefined ? fmtNum(sp.p95_pips, 2) + ' pips' : '-'],
+          ['Window', (sp.window_days !== undefined ? sp.window_days : '-') + ' days'],
+          ['Samples', String(sp.samples !== undefined ? sp.samples : 0)],
+        ]);
+      }
+    }
+
     const contractEl = $('broker-contract');
-    if (contractEl) contractEl.innerHTML = plannedNote('Symbol contract arrives in Phase 1', 'Digits, point, contract size and trading session windows are captured from the EA snapshot.');
+    if (contractEl) {
+      if (!profile) {
+        contractEl.innerHTML = skeleton(4);
+      } else {
+        const sym = profile.symbol || {};
+        const cMeta = $('broker-contract-meta');
+        if (cMeta) cMeta.textContent = sym.broker_name || '-';
+        contractEl.innerHTML = kvRows([
+          ['Digits', String(sym.digits !== undefined ? sym.digits : '-')],
+          ['Point', String(sym.point !== undefined ? sym.point : '-')],
+          ['Contract size', String(sym.contract_size !== undefined ? sym.contract_size : '-')],
+          ['Tick size', String(sym.tick_size !== undefined ? sym.tick_size : '-')],
+          ['Tick value', String(sym.tick_value !== undefined ? sym.tick_value : '-')],
+          ['Swap long / short', fmtNum(sym.swap_long, 2) + ' / ' + fmtNum(sym.swap_short, 2)],
+          ['Stops / freeze (points)', (sym.stops_level_points || 0) + ' / ' + (sym.freeze_level_points || 0)],
+          ['Sessions source', (sym.sessions_source || '-').toUpperCase()],
+        ]);
+      }
+    }
   }
 
   // ----------------------------------------------------------- Evaluation tab
@@ -1522,6 +1682,12 @@
         break;
       case 'settings-retry':
         await loadSettings();
+        break;
+      case 'profile-apply':
+        await saveCommissionOverride(false);
+        break;
+      case 'profile-reset':
+        await saveCommissionOverride(true);
         break;
       case 'broker-retry':
         await refreshBroker();

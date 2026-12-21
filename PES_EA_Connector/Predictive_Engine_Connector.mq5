@@ -29,7 +29,7 @@
 #include "MQL5_resources/PES_Hud.mqh"
 
 //--- Input EA
-input string InpEngineUrl             = "http://127.0.0.1:8000"; // Base URL engine (daftarkan di WebRequest whitelist)
+input string InpEngineUrl             = "http://127.0.0.1:8089"; // Base URL engine (daftarkan di WebRequest whitelist)
 input int    InpHeartbeatSeconds      = 5;                        // Interval heartbeat (detik)
 input int    InpPollSeconds           = 2;                        // Interval polling sinyal (detik)
 input int    InpSnapshotSeconds       = 60;                       // Interval snapshot berkala (detik)

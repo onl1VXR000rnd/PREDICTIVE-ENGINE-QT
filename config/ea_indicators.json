@@ -1,5 +1,16 @@
 {
   "schema_version": "1.0.0",
-  "description": "Indicator handles the EA Connector exports in its snapshot. Phase 0 ships an empty list: the EA reads terminal/account/symbol/chart data only. Phase 1 fills this list (RSI, ATR, EMA, MACD, BB, ADX via standard MQL5 indicator handles) and the EA picks it up from GET /api/v1/ea/config.",
-  "indicators": []
+  "description": "Indicator handles the EA Connector exports in its snapshot using standard MQL5 handles. The EA loads this list from GET /api/v1/ea/config; an empty timeframe means the chart timeframe.",
+  "indicators": [
+    { "id": "rsi", "name": "RSI(14)", "kind": "rsi", "timeframe": "", "buffer": 0, "period": 14 },
+    { "id": "atr", "name": "ATR(14)", "kind": "atr", "timeframe": "", "buffer": 0, "period": 14 },
+    { "id": "ema_50", "name": "EMA(50)", "kind": "ema", "timeframe": "", "buffer": 0, "period": 50 },
+    { "id": "sma_200", "name": "SMA(200)", "kind": "sma", "timeframe": "", "buffer": 0, "period": 200 },
+    { "id": "macd_main", "name": "MACD(12,26,9) MAIN", "kind": "macd", "timeframe": "", "buffer": 0, "fast": 12, "slow": 26, "signal": 9 },
+    { "id": "macd_signal", "name": "MACD(12,26,9) SIGNAL", "kind": "macd", "timeframe": "", "buffer": 1, "fast": 12, "slow": 26, "signal": 9 },
+    { "id": "bb_upper", "name": "Bollinger(20,2) UPPER", "kind": "bb", "timeframe": "", "buffer": 1, "period": 20, "deviation": 2.0 },
+    { "id": "bb_middle", "name": "Bollinger(20,2) MIDDLE", "kind": "bb", "timeframe": "", "buffer": 0, "period": 20, "deviation": 2.0 },
+    { "id": "bb_lower", "name": "Bollinger(20,2) LOWER", "kind": "bb", "timeframe": "", "buffer": 2, "period": 20, "deviation": 2.0 },
+    { "id": "adx_14", "name": "ADX(14)", "kind": "adx", "timeframe": "", "buffer": 0, "period": 14 }
+  ]
 }

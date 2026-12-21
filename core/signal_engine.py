@@ -19,6 +19,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from core import ENGINE_VERSION, PHASE, SCHEMA_VERSION
+from core.bar_store import BarStore
+from core.broker_profile import BrokerProfileStore
 from core.config import ConfigStore
 from core.contracts import format_offset, format_utc, tf_minutes, validate_document
 from core.data_feed import Bar, DataFeed, floor_utc
@@ -393,6 +395,8 @@ class SignalEngine:
         ea: EaSession,
         bus: EventBus,
         clock: Callable[[], datetime] = utc_now,
+        bar_store: BarStore | None = None,
+        profile: BrokerProfileStore | None = None,
     ) -> None:
         self.store = store
         self.feed = feed
@@ -400,6 +404,8 @@ class SignalEngine:
         self.ea = ea
         self.bus = bus
         self._clock = clock
+        self.bar_store = bar_store or BarStore(storage.root)
+        self.profile = profile or BrokerProfileStore(store=store, bar_store=self.bar_store, clock=clock)
 
         # Serialisasi compute (recompute API vs loop scheduler).
         self._compute_lock = threading.RLock()
@@ -407,7 +413,8 @@ class SignalEngine:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._running = False
-        self._last_cycle_marker: datetime | None = None
+        self._last_cycle_marker: tuple[str, str, datetime] | None = None
+        self._last_sync: dict[str, Any] | None = None
 
         self._last_signal: dict[str, Any] | None = None
         self._last_status: str | None = None
@@ -464,9 +471,10 @@ class SignalEngine:
                 tf_seconds = tf_minutes(settings.symbol.timeframe) * 60
                 bar_close = floor_utc(now, tf_seconds)
                 trigger = bar_close + timedelta(seconds=tf_seconds + settings.general.settle_delay_seconds)
-                if now >= trigger and self._last_cycle_marker != bar_close:
+                marker = (settings.symbol.symbol, settings.symbol.timeframe, bar_close)
+                if now >= trigger and self._last_cycle_marker != marker:
                     # Tandai lebih dulu agar bar yang error tidak diretry tiap 0.5 detik.
-                    self._last_cycle_marker = bar_close
+                    self._last_cycle_marker = marker
                     try:
                         self.compute_once(now=now, trigger="scheduler")
                     except Exception as exc:  # loop tidak boleh mati karena satu siklus gagal
@@ -501,6 +509,76 @@ class SignalEngine:
         with self._state_lock:
             return copy.deepcopy(self._last_market) if self._last_market is not None else None
 
+    def last_sync(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            return copy.deepcopy(self._last_sync) if self._last_sync is not None else None
+
+    def broker_profile(self, now: datetime | None = None) -> dict[str, Any]:
+        return self.profile.build(now=now)
+
+    def set_broker_overrides(self, payload: Any, now: datetime | None = None) -> dict[str, Any]:
+        doc = self.profile.set_overrides(payload, now=now)
+        self.bus.publish("INFO", "status.changed", "Broker profile override updated via WebUI.")
+        return doc
+
+    def quality_summary(self, now: datetime | None = None) -> dict[str, Any]:
+        now = (now or self._clock()).astimezone(timezone.utc)
+        settings = self.store.settings
+        symbol = settings.symbol.symbol
+        timeframe = settings.symbol.timeframe
+        broker_symbol = f"{symbol}{settings.symbol.broker_suffix}"
+        stats = self.bar_store.stats(symbol, timeframe)
+        return {
+            "updated_utc": format_utc(now),
+            "feed": self.feed.name,
+            "connected": bool(self.feed.is_connected()),
+            "active": {
+                "symbol": symbol,
+                "broker_symbol": broker_symbol,
+                "timeframe": timeframe,
+                "bars_required": settings.symbol.bars_required,
+                "backfill_bars": settings.symbol.backfill_bars,
+                "horizon_bars": settings.symbol.horizon_bars,
+            },
+            "history_quality": stats,
+            "last_sync": self.last_sync(),
+            "last_data_quality": self.last_data_quality(),
+            "last_market": self.last_market(),
+            "last_status": self.last_status(),
+            "last_cycle_utc": format_utc(self._last_cycle_utc) if self._last_cycle_utc else None,
+            "series": self.bar_store.list_files(),
+        }
+
+    def _sync_bars(self, symbol: str, timeframe: str, now: datetime, settings: Any) -> dict[str, Any]:
+        """Backfill penuh sekali per seri, lalu incremental idempoten ke BarStore."""
+
+        existing = self.bar_store.count(symbol, timeframe)
+        if existing == 0:
+            wanted = int(settings.symbol.backfill_bars)
+            mode = "backfill"
+        else:
+            wanted = 3
+            mode = "incremental"
+        try:
+            bars = self.feed.get_bars(symbol, timeframe, limit=wanted)
+        except Exception as exc:
+            self.bus.publish(
+                "WARN",
+                "data.warning",
+                f"Feed fetch failed for {symbol}/{timeframe}: {type(exc).__name__}: {exc}",
+                symbol=symbol,
+                timeframe=timeframe,
+            )
+            return {"mode": mode, "fetched": 0, "inserted": 0, "duplicates": 0, "error": type(exc).__name__}
+        result = self.bar_store.upsert(symbol, timeframe, list(bars), now=now)
+        return {
+            "mode": mode,
+            "fetched": len(bars),
+            "inserted": int(result["inserted"]),
+            "duplicates": int(result["duplicates"]),
+            "total": int(result["total"]),
+        }
+
     # ----------------------------------------------------------------- compute
     def compute_once(self, now: datetime | None = None, trigger: str = "recompute") -> dict[str, Any]:
         """Hitung satu sinyal stub untuk bar terakhir yang closed (deterministik).
@@ -534,16 +612,26 @@ class SignalEngine:
             market_open = is_market_open(now, windows, gmt_offset)
 
             # ---------------------------------------------------- data quality
+            if hasattr(self.feed, "set_gmt_offset"):
+                try:
+                    self.feed.set_gmt_offset(gmt_offset)
+                except Exception:
+                    pass
             connected = self.feed.is_connected()
-            bars_available = self.feed.bars_available(symbol, timeframe) if connected else 0
+            sync_info: dict[str, Any] = {"mode": "none", "fetched": 0, "inserted": 0, "duplicates": 0}
+            if connected:
+                sync_info = self._sync_bars(symbol, timeframe, now, settings)
+            self._last_sync = dict(sync_info)
+            history = self.bar_store.stats(symbol, timeframe)
+            bars_available = int(history["bars"]) if connected else 0
             bars_required = settings.symbol.bars_required
             last_bar: Bar | None = None
             fresh = False
             age_seconds = max(0.0, (now - bar_close).total_seconds())
             if connected:
-                bars = self.feed.get_bars(symbol, timeframe, limit=bars_required)
-                if bars:
-                    last_bar = bars[-1]
+                tail = self.bar_store.get_bars(symbol, timeframe, limit=1)
+                if tail:
+                    last_bar = tail[-1]
                     last_close = last_bar.open_time_utc + timedelta(seconds=tf_seconds)
                     fresh = abs((last_close - bar_close).total_seconds()) <= 1.0 and age_seconds <= 2 * tf_seconds
 
@@ -563,6 +651,9 @@ class SignalEngine:
                     pass
             spread_pips = round(max(0.0, spread_pips), 2)
             spread_ok = spread_pips <= risk.spread_max_pips
+            if snapshot is not None:
+                self.profile.record_snapshot(snapshot, now)
+            self.profile.record_spread(now, spread_pips)
 
             missing: list[str] = []
             if not connected:
@@ -638,7 +729,7 @@ class SignalEngine:
 
             if status == "OK":
                 reasons = [
-                    "Phase 0 sanity stub: the vol_regime_only template never emits a directional signal.",
+                    "Phase 1 L0 data pipeline: the vol_regime_only template never emits a directional signal.",
                     f"Probability is an uninformative base rate (up={probability['up']:.2f}, "
                     f"down={probability['down']:.2f}); direction is UNCERTAIN.",
                     f"Spread {spread_pips:.2f} pips is within the {risk.spread_max_pips:.2f} pips limit; "
@@ -724,13 +815,14 @@ class SignalEngine:
                 "diagnostics": {
                     "latency_ms": latency_ms,
                     "features_version": PHASE0_FEATURES_VERSION,
-                    "notes": ["phase_0_stub"],
+                    "notes": ["phase_1_l0_data", "stub_decision_template"],
                 },
             }
 
             # Engine tidak boleh pernah menulis sinyal yang melanggar kontrak.
             validate_document("signal", signal_doc)
             self.storage.write_signal(signal_doc)
+            self.profile.persist(now)
 
             # --------------------------------------------------- events + state
             if trigger == "scheduler":

@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""PREDICTIVE ENGINE - launcher (Phase 0: Foundation & Contracts).
+"""PREDICTIVE ENGINE - launcher (Phase 1: L0 Automated Data).
 
 Satu perintah:
     python StartPredictiveEngine.py
 
 Alur:
 1) cek dependensi + load/validasi config
-2) cari port loopback yang bebas (port settings + 0..10)
-3) start server FastAPI/uvicorn di background thread
-4) start SignalEngine loop (bila auto_start_engine true)
-5) buka WebUI di browser default
+2) pilih feed: --feed auto (MT5 jika tersedia, fallback fixture) | mt5 | fixture
+3) bind FIXED 127.0.0.1:8089 (tanpa port shifting; berhenti jelas jika terpakai)
+4) jalankan server + engine loop, buka WebUI.
 """
 
 from __future__ import annotations
@@ -24,18 +23,11 @@ import webbrowser
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
-MAX_PORT_ATTEMPTS = 11  # port diminta + 10 port berikutnya
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="PREDICTIVE ENGINE launcher (Phase 0 - Foundation & Contracts)"
-    )
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=None,
-        help="override server port from settings.yaml (loopback only; default: settings general.port)",
+        description="PREDICTIVE ENGINE launcher (Phase 1 - L0 Automated Data, fixed port 8089)"
     )
     parser.add_argument(
         "--config-dir",
@@ -51,9 +43,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--feed",
-        choices=["fixture"],
-        default="fixture",
-        help="market data feed (Phase 0 supports the deterministic fixture feed only)",
+        choices=["auto", "fixture", "mt5"],
+        default="auto",
+        help="market data feed: auto = MT5 if available else deterministic fixture",
     )
     parser.add_argument(
         "--no-browser",
@@ -74,16 +66,37 @@ def port_available(host: str, port: int) -> bool:
             return False
 
 
+def build_feed(kind: str, settings: object) -> tuple[object, str | None]:
+    """Bangun feed sesuai --feed; mode auto fallback ke fixture dengan catatan."""
+
+    from core.data_feed import FixtureFeed
+
+    if kind == "fixture":
+        return FixtureFeed(), None
+
+    from core.mt5_feed import MT5Feed
+
+    symbol_cfg = getattr(settings, "symbol")
+    broker_symbol = f"{symbol_cfg.symbol}{symbol_cfg.broker_suffix}" if symbol_cfg.broker_suffix else None
+    mt5_feed = MT5Feed(broker_symbol=broker_symbol)
+    try:
+        mt5_feed.connect()
+        return mt5_feed, None
+    except Exception as exc:
+        if kind == "mt5":
+            raise RuntimeError(f"MT5 feed unavailable: {exc}") from exc
+        return FixtureFeed(), f"MT5 unavailable ({exc}); using deterministic fixture feed."
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.port is not None and not (1024 <= args.port <= 65535):
-        print("[ERROR] --port must be within 1024..65535", file=sys.stderr)
-        return 2
 
     # Cek dependensi lebih awal dengan pesan yang jelas untuk pengguna.
     try:
+        import duckdb  # noqa: F401
         import fastapi  # noqa: F401
         import jsonschema  # noqa: F401
+        import pyarrow  # noqa: F401
         import pydantic  # noqa: F401
         import uvicorn
         import yaml  # noqa: F401
@@ -94,9 +107,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    from core import ENGINE_NAME, ENGINE_VERSION, PHASE
+    from core import ENGINE_NAME, ENGINE_VERSION, HOST, PHASE, PORT
     from core.config import ConfigError, ConfigStore
-    from core.data_feed import FixtureFeed
     from core.server import create_app
     from core.signal_engine import utc_now
 
@@ -107,10 +119,22 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     settings = store.settings
-    host = "127.0.0.1"
-    requested_port = args.port if args.port is not None else settings.general.port
+    host = HOST
+    port = PORT
     data_dir = args.data_dir if args.data_dir is not None else REPO_ROOT / settings.general.data_dir
-    feed = FixtureFeed()
+
+    if not port_available(host, port):
+        print(
+            f"[ERROR] {host}:{port} is already in use. Stop the process using port {port} and run again.",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        feed, feed_note = build_feed(args.feed, settings)
+    except RuntimeError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
 
     server_holder: dict[str, object] = {"server": None}
 
@@ -128,41 +152,27 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     log_level = settings.general.log_level.lower()
-    server = None
-    port = None
-    thread = None
-    for offset in range(MAX_PORT_ATTEMPTS):
-        candidate_port = requested_port + offset
-        if candidate_port > 65535 or not port_available(host, candidate_port):
-            continue
-        config = uvicorn.Config(
-            app,
-            host=host,
-            port=candidate_port,
-            log_level=log_level,
-            access_log=False,
-        )
-        candidate_server = uvicorn.Server(config)
-        candidate_thread = threading.Thread(
-            target=candidate_server.run,
-            name="predictive-engine-server",
-            daemon=True,
-        )
-        candidate_thread.start()
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline and candidate_thread.is_alive() and not candidate_server.started:
-            time.sleep(0.05)
-        if candidate_server.started:
-            server, port, thread = candidate_server, candidate_port, candidate_thread
-            break
-        candidate_server.should_exit = True
-        candidate_thread.join(timeout=3.0)
-
-    if server is None or port is None or thread is None:
-        print(
-            f"[ERROR] Could not bind {host}:{requested_port}-{requested_port + MAX_PORT_ATTEMPTS - 1}.",
-            file=sys.stderr,
-        )
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level=log_level,
+        access_log=False,
+    )
+    server = uvicorn.Server(config)
+    thread = threading.Thread(
+        target=server.run,
+        name="predictive-engine-server",
+        daemon=True,
+    )
+    thread.start()
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline and thread.is_alive() and not server.started:
+        time.sleep(0.05)
+    if not server.started:
+        server.should_exit = True
+        thread.join(timeout=3.0)
+        print(f"[ERROR] Could not bind {host}:{port}.", file=sys.stderr)
         return 1
 
     server_holder["server"] = server
@@ -175,12 +185,12 @@ def main(argv: list[str] | None = None) -> int:
     if settings.general.auto_start_engine:
         app.state.engine.start()
 
-    print(f"{ENGINE_NAME} {ENGINE_VERSION} - Phase {PHASE} (Foundation & Contracts)")
+    print(f"{ENGINE_NAME} {ENGINE_VERSION} - Phase {PHASE} (L0 - Automated Data)")
     print(f"WebUI : {url}")
     print(f"API   : {url}api/v1/health")
-    if port != requested_port:
-        print(f"Note  : port {requested_port} was busy; using {port} instead.")
-    print(f"Feed  : {feed.name} (deterministic synthetic candles; MT5 feed arrives in Phase 1)")
+    if feed_note:
+        print(f"Note  : {feed_note}")
+    print(f"Feed  : {feed.name}")
     print(f"Config: {store.settings_path}")
     print(f"Data  : {Path(data_dir).resolve()}")
     print("Stop  : press Ctrl+C (or POST /api/v1/engine/shutdown)")
@@ -200,6 +210,12 @@ def main(argv: list[str] | None = None) -> int:
             app.state.engine.stop()
         except Exception:
             pass
+        shutdown_feed = getattr(feed, "shutdown", None)
+        if callable(shutdown_feed):
+            try:
+                shutdown_feed()
+            except Exception:
+                pass
         server.should_exit = True
         thread.join(timeout=5.0)
         try:
