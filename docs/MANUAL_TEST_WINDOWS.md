@@ -111,7 +111,39 @@ curl.exe "http://127.0.0.1:8000/api/v1/signal?symbol=EURUSD&timeframe=M15"
   (`ea_offline`).
 - The EA never opens orders: check the MT5 Journal/Trade tab - no trades appear.
 
-## 8. Shutdown
+## 8. Phase 6 forward demo test (4-8 weeks)
+
+Phase 6 only needs a short smoke check in the sandbox; the real forward test runs
+here on the Windows PC with MT5:
+
+1. Compile `PES_EA_Connector/Predictive_Engine_Connector.mq5` in MetaEditor (F7)
+   and attach it to the XAUUSD M15 chart on a **demo** account.
+2. Keep the engine and the EA running during market hours for 4-8 weeks or until
+   at least 200 signals have been published. No extra step is needed: after
+   `expires_at_utc` the engine resolves each signal into `hit`/`miss`/`timeout`
+   and records the EA `received`/`expired` acknowledgements.
+3. Open the WebUI Evaluation tab and check the **Forward vs Backtest** panel:
+   Forward vs Backtest table, scoreboard (win rate, pips, profit factor,
+   per-template and weekly), calibration (Brier, ECE, reliability bins) and the
+   rolling Brier vs OOS drift chart. The same data is available from
+   `GET /api/v1/forward/summary` (append `?refresh=1` to bypass the 10 s cache).
+4. Expected after enough resolved signals (default `forward.min_resolved = 20`,
+   `forward.drift_min_samples = 20`, `forward.rolling_window = 50`):
+   - status `OK` when rolling forward Brier stays within `forward.drift_margin`
+     (default 0.08) of the OOS Brier; the model keeps its OOS verdict.
+   - status `DRIFT` when rolling forward Brier exceeds OOS by the margin: a
+     `drift.warning` event appears in `/api/v1/logs?type=drift.warning`,
+     `data/models/registry.json` shows `status: "under_review"` and
+     `promoted: false`, new signals show `verdict: "UNDER_REVIEW"` and stay
+     non-directional. The model is not promoted until a later OK check clears it.
+   - status `INSUFFICIENT_DATA` before the minimum sample is reached.
+5. Check `data/signals/acks.jsonl`: each signal should have `received` and
+   (after expiry) `expired` entries from the EA, and the MT5 Experts log should
+   show `signal received` / `signal expired` lines.
+6. Record the demo run result (dates, signal count, win rate, forward Brier,
+   OOS Brier, drift status) for the Phase 7 review.
+
+## 9. Shutdown
 
 File > Exit in the WebUI, or Ctrl+C in the launcher console. The engine stops
 cleanly, writes an `engine.stopped` event, and the server closes.

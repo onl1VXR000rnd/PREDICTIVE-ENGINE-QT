@@ -118,7 +118,15 @@ def test_phase3_webui_walk_forward_assets():
     app_js = (WEBUI / "app.js").read_text(encoding="utf-8")
     styles = (WEBUI / "styles.css").read_text(encoding="utf-8")
 
-    for marker in ("btn-run-eval", "eval-walkforward", "eval-wf-meta", "Phase 5", "ov-risk"):
+    for marker in (
+        "btn-run-eval",
+        "eval-walkforward",
+        "eval-wf-meta",
+        "Phase 6",
+        "ov-risk",
+        "eval-forward",
+        "eval-forward-meta",
+    ):
         assert marker in index_html, marker
     for marker in (
         "renderRisk",

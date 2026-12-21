@@ -1,10 +1,10 @@
-"""PREDICTIVE ENGINE - core package (Phase 5: L4 Decision & L5 Risk)."""
+"""PREDICTIVE ENGINE - core package (Phase 6: Uji Maju Demo)."""
 
 from __future__ import annotations
 
 ENGINE_NAME = "PREDICTIVE ENGINE"
-ENGINE_VERSION = "0.6.0"
-PHASE = 5
+ENGINE_VERSION = "0.7.0"
+PHASE = 6
 SCHEMA_VERSION = "1.0.0"
 
 # Lock lingkungan: server selalu bind loopback di port statis ini (tidak bergeser).

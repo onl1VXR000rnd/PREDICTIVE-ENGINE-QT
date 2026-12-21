@@ -31,12 +31,14 @@ from core.contracts import format_offset, format_utc, tf_minutes, validate_docum
 from core.data_feed import Bar, DataFeed, floor_utc
 from core.decision import derive_decision
 from core.features import FEATURES_VERSION, attach_ea_features, attach_l1_snapshot, build_price_features
+from core.forward import apply_drift_status, build_forward_report, extract_oos_reference
 from core.labeling import atr_series
 from core.market_state import KalmanTrend, MarketStateAnalyzer, MarketStateStore, _settings_fingerprint
 from core.labeling import resolve_signal_outcome
 from core.risk import RiskAssessment, atr_stats_from_bars, estimate_cost_pips, evaluate_risk
 from core.models import (
     MODEL_VERSION,
+    ModelRegistry,
     build_model_matrix,
     confidence_from_sigma,
     top_feature_reasons,
@@ -454,6 +456,11 @@ class SignalEngine:
         self._last_market_state: dict[str, Any] | None = None
         self._last_evaluation: dict[str, Any] | None = None
 
+        # Phase 6: uji maju - cache laporan, status drift sebelumnya (edge-triggered event).
+        self._forward_lock = threading.RLock()
+        self._forward_cache: tuple[datetime, dict[str, Any]] | None = None
+        self._last_forward_status: str | None = None
+
     # ------------------------------------------------------------- lifecycle
     @property
     def is_running(self) -> bool:
@@ -531,19 +538,21 @@ class SignalEngine:
         *,
         now: datetime | None = None,
         cache: dict[str, Any] | None = None,
+        bar_limit: int = 500,
     ) -> dict[str, Any]:
         """Observasi outcome sinyal dari bar closed setelah bar entry (Fase 5)."""
 
         try:
             symbol = str(doc.get("symbol") or "").upper()
             timeframe = str(doc.get("timeframe") or "").upper()
+            limit = max(1, int(bar_limit))
             if not symbol or not timeframe:
                 return {"outcome": "none", "outcome_detail": None}
-            key = f"{symbol}:{timeframe}"
+            key = f"{symbol}:{timeframe}:{limit}"
             bucket = cache if cache is not None else {}
             if key not in bucket:
                 tf_sec = tf_minutes(timeframe) * 60
-                bars = self.bar_store.get_bars(symbol, timeframe, limit=500)
+                bars = self.bar_store.get_bars(symbol, timeframe, limit=limit)
                 pip = 0.0
                 snapshot = self.ea.latest_snapshot()
                 if snapshot is not None:
@@ -563,7 +572,7 @@ class SignalEngine:
                 bars,
                 pip_size=pip,
                 tf_seconds=tf_sec,
-                now=now or self.clock(),
+                now=now or self._clock(),
             )
         except Exception:
             return {"outcome": "none", "outcome_detail": None}
@@ -602,6 +611,137 @@ class SignalEngine:
 
     def latest_walk_forward(self) -> dict[str, Any]:
         return self.evaluation.latest()
+
+    # ------------------------------------------------------------ Phase 6 forward
+    def _model_entry(self, template_id: str) -> dict[str, Any] | None:
+        try:
+            doc = ModelRegistry(self.storage.root).load()
+        except Exception:
+            return None
+        entry = (doc.get("models") or {}).get(template_id)
+        return entry if isinstance(entry, dict) else None
+
+    def model_under_review(self, template_id: str) -> bool:
+        entry = self._model_entry(template_id)
+        return bool(entry and entry.get("status") == "under_review")
+
+    def record_ack(self, doc: dict[str, Any]) -> None:
+        """Catat ACK EA (received/displayed/ignored/expired) ke bus event."""
+
+        status = str(doc.get("status") or "unknown")
+        signal_id = doc.get("signal_id")
+        self.bus.publish(
+            "WARN" if status == "expired" else "INFO",
+            "signal.ack",
+            f"EA ACK {status} for signal {signal_id or doc.get('idempotency_key', '-')}.",
+            signal_id=str(signal_id) if signal_id else None,
+        )
+
+    def forward_report(self, *, now: datetime | None = None, ttl_seconds: float = 10.0) -> dict[str, Any]:
+        """Laporan uji maju Fase 6 (scoreboard, kalibrasi, drift vs OOS) + aksi drift."""
+
+        current = (now or self._clock()).astimezone(timezone.utc)
+        with self._forward_lock:
+            cached = self._forward_cache
+            if cached is not None and ttl_seconds > 0:
+                age = (current - cached[0]).total_seconds()
+                if 0 <= age < ttl_seconds:
+                    return copy.deepcopy(cached[1])
+            settings = self.store.settings
+            cfg = settings.forward
+            rows: list[dict[str, Any]] = []
+            cache: dict[str, Any] = {}
+            for doc in self.storage.read_signal_log():
+                if not isinstance(doc, dict):
+                    continue
+                outcome = self.signal_outcome(
+                    doc,
+                    now=current,
+                    cache=cache,
+                    bar_limit=int(cfg.bar_limit),
+                )
+                rows.append(
+                    {
+                        "signal": doc,
+                        "outcome": outcome.get("outcome"),
+                        "outcome_detail": outcome.get("outcome_detail"),
+                    }
+                )
+            wf = self.evaluation.latest()
+            reports = wf.get("templates") if isinstance(wf, dict) else None
+            reports = reports if isinstance(reports, dict) else {}
+            template_id = str(settings.strategy.template)
+            report = reports.get(template_id)
+            if not isinstance(report, dict):
+                active_id = wf.get("active_template_id") if isinstance(wf, dict) else None
+                if isinstance(active_id, str) and isinstance(reports.get(active_id), dict):
+                    template_id = active_id
+                    report = reports.get(active_id)
+            entry = self._model_entry(template_id)
+            acks_reader = getattr(self.storage, "read_acks", None)
+            acks: list[dict[str, Any]] = []
+            if callable(acks_reader):
+                try:
+                    acks = acks_reader()
+                except Exception:
+                    acks = []
+            result = build_forward_report(
+                rows,
+                forward_cfg=cfg,
+                oos=extract_oos_reference(report) if isinstance(report, dict) else None,
+                template_id=template_id,
+                template_version=report.get("template_version") if isinstance(report, dict) else None,
+                registry_entry=entry,
+                acks=acks,
+                now=current,
+            )
+            drift = result["drift"]
+            drift_state = str(drift.get("status") or "")
+            if drift_state in ("DRIFT", "OK"):
+                try:
+                    applied = apply_drift_status(
+                        ModelRegistry(self.storage.root),
+                        template_id,
+                        drift_status=drift_state,
+                        reason=str(drift.get("reason") or ""),
+                        now=current,
+                    )
+                except Exception as exc:
+                    applied = {"changed": False, "status": None}
+                    self.bus.publish(
+                        "WARN",
+                        "data.warning",
+                        f"Registry drift update failed: {type(exc).__name__}: {exc}",
+                    )
+                if applied.get("status") is not None:
+                    result["model"]["status"] = applied["status"]
+                    result["model"]["promoted"] = bool(applied.get("promoted"))
+                    result["model"]["under_review"] = bool(applied.get("under_review"))
+            previous = self._last_forward_status
+            if drift_state == "DRIFT" and previous != "DRIFT":
+                self.bus.publish(
+                    "WARN",
+                    "drift.warning",
+                    f"Forward drift on {template_id}: {drift.get('reason')}",
+                    data={
+                        "template_id": template_id,
+                        "delta_brier": drift.get("delta_brier"),
+                        "oos_brier": drift.get("oos_brier"),
+                        "forward_rolling_brier": drift.get("forward_rolling_brier"),
+                        "drift_margin": drift.get("drift_margin"),
+                        "model_status": result["model"]["status"],
+                    },
+                )
+            elif previous == "DRIFT" and drift_state == "OK" and result["model"].get("promoted"):
+                self.bus.publish(
+                    "INFO",
+                    "model.promoted",
+                    f"Model {template_id} drift cleared; status validated and promoted for live overlay.",
+                    data={"template_id": template_id, "status": result["model"]["status"]},
+                )
+            self._last_forward_status = drift_state
+            self._forward_cache = (current, result)
+            return copy.deepcopy(result)
 
     def _meta_overlay(
         self,
@@ -729,6 +869,9 @@ class SignalEngine:
         report = (latest.get("templates") or {}).get(template.id) if isinstance(latest, dict) else None
         verdict = report.get("verdict") if isinstance(report, dict) else None
         overlay["verdict"] = str(verdict) if verdict else "NOT_EVALUATED"
+        if self.model_under_review(template.id):
+            overlay["verdict"] = "UNDER_REVIEW"
+            return overlay
         if (
             not isinstance(report, dict)
             or verdict != "VALIDATED"
@@ -1437,4 +1580,12 @@ class SignalEngine:
                 timeframe=timeframe,
                 signal_id=signal_id,
             )
+            try:
+                self.forward_report(now=now, ttl_seconds=0.0)
+            except Exception as exc:  # pragma: no cover - defensive
+                self.bus.publish(
+                    "WARN",
+                    "data.warning",
+                    f"Forward evaluation failed: {type(exc).__name__}: {exc}",
+                )
             return signal_doc

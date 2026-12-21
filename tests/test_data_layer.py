@@ -894,6 +894,7 @@ def test_signal_overlay_requires_validated_template(store):
     fake = SimpleNamespace(
         evaluation=SimpleNamespace(latest=lambda: {"templates": {"trend_follow": report}}),
         bar_store=SimpleNamespace(get_bars=lambda symbol, timeframe, limit=1200: list(bars)),
+        model_under_review=lambda template_id: False,
     )
     overlay = SignalEngine._template_overlay(
         fake,

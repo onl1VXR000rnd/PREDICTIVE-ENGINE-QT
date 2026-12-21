@@ -71,6 +71,7 @@ double   g_sigTpPips          = 0.0;
 double   g_sigPDD             = 0.0;
 double   g_sigES              = 0.0;
 datetime g_lastSignalUtc      = 0;
+bool     g_sigExpiredAck      = false;
 
 //+------------------------------------------------------------------+
 //| Helper                                                           |
@@ -398,8 +399,21 @@ void PePollSignal()
       if(StringLen(key) > 0 && key != g_sigKey)
       {
          g_sigKey = key;
+         g_sigExpiredAck = false;
+         PeSendAck(key, id, "received");
+         PeLog(1, "signal received: " + (StringLen(id) > 0 ? id : key));
          PeHandleNewSignal();
          PeSendAck(key, id, "displayed");
+      }
+      if(!g_sigExpiredAck && StringLen(key) > 0 && StringLen(g_sigExpires) >= 19)
+      {
+         datetime expDt = PeParseIsoUtc(g_sigExpires);
+         if(expDt > 0 && TimeGMT() > expDt)
+         {
+            g_sigExpiredAck = true;
+            PeSendAck(key, id, "expired");
+            PeLog(1, "signal expired: " + (StringLen(id) > 0 ? id : key) + " at " + g_sigExpires);
+         }
       }
       return;
    }

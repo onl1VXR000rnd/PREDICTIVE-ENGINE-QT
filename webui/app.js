@@ -127,6 +127,7 @@
     evaluationError: null,
     evaluationLoading: false,
     walkForward: null,
+    forward: null,
     evalRun: null,
     evalRunTimer: null,
     evalStarting: false,
@@ -457,6 +458,7 @@
     if (res.ok) {
       state.evaluation = res.data && res.data.available ? res.data.evaluation : null;
       state.walkForward = (res.data && res.data.walk_forward) || null;
+      state.forward = (res.data && res.data.forward) || null;
       state.evalRun = (res.data && res.data.run) || null;
       state.evaluationError = null;
     } else {
@@ -1512,6 +1514,114 @@
     return svg + '<div class="chart-legend"><span class="legend-accent">calibrated</span><span class="legend-warn">raw</span></div>';
   }
 
+  function forwardDriftSvg(drift) {
+    const pts = (drift && drift.rolling) || [];
+    if (!pts.length) return '';
+    const oos = drift.oos_brier;
+    const hasOos = oos !== null && oos !== undefined && Number.isFinite(Number(oos));
+    const vals = pts.map((p) => Number(p.brier)).filter((v) => Number.isFinite(v));
+    if (hasOos) vals.push(Number(oos));
+    if (!vals.length) return '';
+    const minV = Math.max(0, Math.min.apply(null, vals) - 0.03);
+    const maxV = Math.max.apply(null, vals) + 0.03;
+    const w = 560;
+    const h = 140;
+    const padL = 42;
+    const padR = 14;
+    const padT = 10;
+    const padB = 24;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    const span = Math.max(1e-6, maxV - minV);
+    const py = (v) => padT + (1 - (v - minV) / span) * plotH;
+    const px = (i) => padL + (pts.length === 1 ? plotW / 2 : (i / (pts.length - 1)) * plotW);
+    const line = pts.map((p, i) => px(i).toFixed(1) + ',' + py(Number(p.brier)).toFixed(1)).join(' ');
+    let svg = '<svg viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="Rolling forward Brier vs OOS Brier" style="width:100%;max-width:620px;height:auto;display:block">';
+    svg += '<line x1="' + padL + '" y1="' + (h - padB) + '" x2="' + (w - padR) + '" y2="' + (h - padB) + '" stroke="var(--border)"></line>';
+    svg += '<line x1="' + padL + '" y1="' + padT + '" x2="' + padL + '" y2="' + (h - padB) + '" stroke="var(--border)"></line>';
+    if (hasOos) {
+      svg += '<line x1="' + padL + '" y1="' + py(Number(oos)).toFixed(1) + '" x2="' + (w - padR) + '" y2="' + py(Number(oos)).toFixed(1) + '" stroke="var(--warn, #f59e0b)" stroke-dasharray="4 3"></line>';
+      svg += '<text x="' + (w - padR) + '" y="' + (py(Number(oos)) - 4).toFixed(1) + '" text-anchor="end" font-size="9" fill="var(--text-muted)">OOS ' + Number(oos).toFixed(4) + '</text>';
+    }
+    svg += '<polyline points="' + line + '" fill="none" stroke="var(--accent)" stroke-width="2"></polyline>';
+    svg += '<text x="4" y="' + (padT + 8) + '" font-size="9" fill="var(--text-muted)">' + maxV.toFixed(3) + '</text>';
+    svg += '<text x="4" y="' + (h - padB) + '" font-size="9" fill="var(--text-muted)">' + minV.toFixed(3) + '</text>';
+    svg += '<text x="' + (padL + plotW / 2) + '" y="' + (h - 6) + '" text-anchor="middle" font-size="9" fill="var(--text-muted)">resolved signals in rolling window</text>';
+    svg += '</svg>';
+    return svg;
+  }
+
+  function renderForward(el) {
+    const meta = $('eval-forward-meta');
+    const fwd = state.forward;
+    if (!fwd) {
+      if (meta) meta.textContent = 'Phase 6';
+      el.innerHTML = plannedNote('No forward report yet', 'Forward scoreboard, calibration and drift appear once signals are published and resolved.');
+      return;
+    }
+    const drift = fwd.drift || {};
+    const sb = fwd.scoreboard || {};
+    const cal = fwd.calibration || {};
+    const model = fwd.model || {};
+    const cmp = fwd.vs_backtest || {};
+    const f = cmp.forward || {};
+    const b = cmp.backtest || {};
+    const acks = fwd.acks || {};
+    const status = String(drift.status || fwd.status || 'INSUFFICIENT_DATA');
+    const statusCls = status === 'OK' ? 'ok' : (status === 'DRIFT' ? 'error' : 'warn');
+    const modelCls = model.under_review ? 'error' : (model.promoted ? 'ok' : 'warn');
+    if (meta) meta.textContent = 'as of ' + (fwd.generated_utc || '-');
+    const num = (v, d) => (v === null || v === undefined ? '-' : fmtNum(v, d));
+    const pctOr = (v) => (v === null || v === undefined ? '-' : fmtPct(v));
+    let html = '<div class="panel-head" style="border:0;padding-left:0;padding-right:0"><span>' +
+      escapeHtml(fwd.template_id || '-') + (fwd.template_version ? ' v' + escapeHtml(fwd.template_version) : '') +
+      ' &middot; forward calibration ' + (fwd.available ? 'available' : 'pending') + '</span>' +
+      badge(status, statusCls) + ' ' +
+      badge(String(model.status || 'unknown').toUpperCase(), modelCls) + ' ' +
+      (model.promoted ? badge('PROMOTED', 'ok') : badge('NOT PROMOTED', 'warn')) + '</div>';
+    html += '<p class="risk-note">' + escapeHtml(drift.reason || '') + '</p>';
+    html += '<p class="block-title">Forward (demo) vs backtest (out-of-sample)</p>' +
+      '<table class="data-table"><thead><tr><th>METRIC</th><th>FORWARD</th><th>BACKTEST</th></tr></thead><tbody>' +
+      '<tr><td>Brier</td><td>' + num(f.brier, 4) + '</td><td>' + num(b.brier, 4) + '</td></tr>' +
+      '<tr><td>ECE</td><td>' + num(f.ece, 4) + '</td><td>' + num(b.ece, 4) + '</td></tr>' +
+      '<tr><td>Win rate</td><td>' + pctOr(f.win_rate) + '</td><td>' + pctOr(b.win_rate) + '</td></tr>' +
+      '<tr><td>Avg pips / trade</td><td>' + num(f.avg_pips, 2) + '</td><td>' + num(b.avg_trade_pips, 2) + '</td></tr>' +
+      '<tr><td>Profit factor</td><td>' + num(f.profit_factor, 3) + '</td><td>' + num(b.profit_factor, 3) + '</td></tr>' +
+      '<tr><td>Samples / trades</td><td>' + String(f.n !== undefined && f.n !== null ? f.n : 0) + '</td><td>' +
+      String(b.n_trades !== undefined && b.n_trades !== null ? b.n_trades : '-') + '</td></tr>' +
+      '</tbody></table>';
+    html += '<p class="block-title">Scoreboard (signals vs result)</p>' + kvRows([
+      ['Signals / directional', String(sb.signals || 0) + ' / ' + String(sb.directional || 0)],
+      ['Hit / miss / timeout', String(sb.hit || 0) + ' / ' + String(sb.miss || 0) + ' / ' + String(sb.timeout || 0)],
+      ['Pending / none', String(sb.pending || 0) + ' / ' + String(sb.none || 0)],
+      ['Win rate (hit / barrier resolved)', pctOr(sb.win_rate)],
+      ['Sum / avg pips', num(sb.sum_pips, 2) + ' / ' + num(sb.avg_pips, 2)],
+      ['Profit factor', num(sb.profit_factor, 3)],
+      ['EA ACK received/displayed/ignored/expired', String(acks.received || 0) + ' / ' + String(acks.displayed || 0) + ' / ' +
+        String(acks.ignored || 0) + ' / ' + String(acks.expired || 0)],
+    ]);
+    html += '<p class="block-title">Calibration drift vs OOS (rolling window ' + String(drift.rolling_window || 0) +
+      ', margin ' + num(drift.drift_margin, 3) + ')</p>' + kvRows([
+        ['Samples / min resolved', String(drift.n_samples || 0) + ' / ' + String(drift.min_resolved || 0)],
+        ['Forward Brier / rolling', num(drift.forward_brier, 4) + ' / ' + num(drift.forward_rolling_brier, 4)],
+        ['OOS Brier', num(drift.oos_brier, 4)],
+        ['Delta (forward - OOS)', num(drift.delta_brier, 4)],
+      ]);
+    const chart = forwardDriftSvg(drift);
+    if (chart) html += '<p class="block-title">Rolling forward Brier vs OOS</p>' + chart;
+    const relRows = (cal.reliability || []).filter((r) => r.count);
+    if (relRows.length) {
+      html += '<p class="block-title">Forward reliability bins</p>' +
+        '<table class="data-table"><thead><tr><th>BIN</th><th>COUNT</th><th>MEAN PRED</th><th>HIT RATE</th></tr></thead><tbody>';
+      relRows.forEach((r) => {
+        html += '<tr><td>' + fmtNum(r.bin_low, 1) + ' - ' + fmtNum(r.bin_high, 1) + '</td><td>' + String(r.count) + '</td>' +
+          '<td>' + num(r.mean_pred, 3) + '</td><td>' + pctOr(r.hit_rate) + '</td></tr>';
+      });
+      html += '</tbody></table>';
+    }
+    el.innerHTML = html;
+  }
+
   function renderEvaluation() {
     const tplEl = $('eval-templates');
     const meta = $('eval-templates-meta');
@@ -1519,6 +1629,7 @@
     const l1Meta = $('eval-l1-meta');
     const chartsEl = $('eval-charts');
     const wfEl = $('eval-walkforward');
+    const fwdEl = $('eval-forward');
     const ev = state.evaluation;
     if (gateEl) {
       if (state.evaluationError) {
@@ -1589,7 +1700,7 @@
         runHtml = banner('error', 'Evaluation failed: ' + escapeHtml(run.error || 'unknown error'), 'eval-retry');
       }
       if (wfMeta) {
-        wfMeta.textContent = wf && wf.generated_utc ? ('as of ' + wf.generated_utc) : 'Phase 5';
+        wfMeta.textContent = wf && wf.generated_utc ? ('as of ' + wf.generated_utc) : 'Phase 6';
       }
       if (!wf || !wf.available) {
         wfEl.innerHTML = runHtml + plannedNote(
@@ -1746,6 +1857,7 @@
         animateFills(wfEl);
       }
     }
+    if (fwdEl) renderForward(fwdEl);
     if (!tplEl) return;
     if (state.templatesLoading && !state.templates) {
       tplEl.innerHTML = '<div style="padding:var(--sp-3)">' + skeleton(3) + '</div>';

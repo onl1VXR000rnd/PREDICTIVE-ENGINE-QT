@@ -1637,6 +1637,23 @@ class EvaluationService:
                     ml_section["artifact_file"] = rel_artifact
                     report["artifacts"]["meta_model"] = rel_artifact
                     registry = ModelRegistry(self.data_dir)
+                    previous_raw = (registry.load().get("models") or {}).get(tid)
+                    previous_entry = previous_raw if isinstance(previous_raw, dict) else {}
+                    verdict_now = report.get("verdict")
+                    if previous_entry.get("status") == "under_review":
+                        model_status = "under_review"
+                        status_reason = previous_entry.get("status_reason") or (
+                            "Forward drift flagged under_review."
+                        )
+                    elif verdict_now == "VALIDATED":
+                        model_status = "validated"
+                        status_reason = "Follows the OOS release gate verdict; forward drift not detected."
+                    elif verdict_now == "REJECTED":
+                        model_status = "rejected"
+                        status_reason = "OOS release gate rejected the model."
+                    else:
+                        model_status = "candidate"
+                        status_reason = f"OOS verdict {verdict_now or 'NOT_EVALUATED'}; not promoted."
                     entry = {
                         "template_id": tid,
                         "template_version": template.version,
@@ -1647,7 +1664,11 @@ class EvaluationService:
                         "calibration": ml_section.get("calibration"),
                         "data_hash": report.get("dataset", {}).get("data_hash"),
                         "trained_utc": format_utc(now),
-                        "verdict": report.get("verdict"),
+                        "verdict": verdict_now,
+                        "status": model_status,
+                        "status_reason": status_reason,
+                        "status_updated_utc": format_utc(now),
+                        "promoted": bool(model_status == "validated" and verdict_now == "VALIDATED"),
                         "metrics": {
                             "brier": (ml_section.get("metrics") or {}).get("brier"),
                             "brier_skill_score": (ml_section.get("metrics") or {}).get("brier_skill_score"),

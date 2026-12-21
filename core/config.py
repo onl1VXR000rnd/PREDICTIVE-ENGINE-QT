@@ -311,6 +311,27 @@ class BacktestSettings(BaseModel):
         return value
 
 
+class ForwardSettings(BaseModel):
+    """Phase 6: uji maju demo - scoreboard, kalibrasi forward, drift vs OOS."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    min_resolved: int = Field(default=20, ge=1, le=10000)
+    drift_min_samples: int = Field(default=20, ge=5, le=2000)
+    rolling_window: int = Field(default=50, ge=5, le=2000)
+    drift_margin: float = Field(default=0.08, ge=0.0, le=1.0)
+    ece_bins: int = Field(default=10, ge=2, le=50)
+    bar_limit: int = Field(default=6000, ge=500, le=20000)
+
+    @field_validator("rolling_window")
+    @classmethod
+    def _window_covers_min_samples(cls, value: int, info: ValidationInfo) -> int:
+        min_samples = info.data.get("drift_min_samples")
+        if min_samples is not None and value < min_samples:
+            raise ValueError("rolling_window must be >= drift_min_samples")
+        return value
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -325,6 +346,7 @@ class Settings(BaseModel):
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     market_state: MarketStateSettings = Field(default_factory=MarketStateSettings)
     backtest: BacktestSettings = Field(default_factory=BacktestSettings)
+    forward: ForwardSettings = Field(default_factory=ForwardSettings)
 
 
 class BaselineSpec(BaseModel):

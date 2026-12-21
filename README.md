@@ -8,9 +8,9 @@ or modifies orders.**
 
 Full design: `docs/PREDICTIVE-ENGINE_BLUEPRINT.md`.
 
-## Current status: Phase 5 - L4 Decision & L5 Risk
+## Current status: Phase 6 - Uji Maju Demo (Forward Demo Test)
 
-Phases 0-5 ship the contracts, the engine skeleton, the L0 data layer (Parquet +
+Phases 0-6 ship the contracts, the engine skeleton, the L0 data layer (Parquet +
 DuckDB bar store, FixtureFeed/MT5Feed, session calendar), the L1 market-state
 models (EWMA baseline, GJR-GARCH(1,1), 3-state Gaussian HMM, Kalman trend), the
 L2 fast-cutter layer (triple-barrier labels, causal feature builder v1.1 with
@@ -31,25 +31,39 @@ max_positions, P(DD) limit). Templates `mean_reversion`, `breakout` and
 `conservative` join the registry; `GET /api/v1/signals` adds an observed
 `outcome` (`hit`/`miss`/`timeout`/`pending`/`none`); the WebUI shows a Risk &
 Sizing panel and outcome column, and the EA HUD prints the advisory risk line.
+Phase 6 adds the forward demo test layer (`core/forward.py`): every published
+signal is resolved after `expires_at_utc` into `hit`/`miss`/`timeout`/`pending`
+and rolled into a scoreboard (win rate, pips, profit factor, per-template and
+weekly breakdown). Forward calibration (Brier, log-loss, ECE, reliability bins)
+is compared against the walk-forward OOS reference via a causal rolling Brier;
+when the rolling Brier exceeds OOS by the `forward.drift_margin` the engine
+emits a `drift.warning` event, marks the model `under_review` in the registry,
+and blocks the live overlay (`verdict: UNDER_REVIEW`) until the drift clears.
+EA `received` and `expired` acknowledgements are logged as `signal.ack` events.
+The WebUI Evaluation tab shows Forward vs Backtest, the scoreboard and the
+drift chart; thresholds live under `forward:` in `config/settings.yaml`.
 
 | Component | Path | Notes |
 |---|---|---|
 | Contract schemas (v1.0.0) | `schemas/*.schema.json` | `signal`, `ea_snapshot`, `broker_profile`, `event` |
-| Engine | `core/` | `config.py`, `contracts.py`, `decision.py`, `data_feed.py`, `bar_store.py`, `mt5_feed.py`, `broker_profile.py`, `market_state.py`, `labeling.py`, `features.py`, `models.py`, `ml_eval.py`, `backtest.py`, `risk.py`, `storage.py`, `signal_engine.py`, `server.py` |
+| Engine | `core/` | `config.py`, `contracts.py`, `decision.py`, `data_feed.py`, `bar_store.py`, `mt5_feed.py`, `broker_profile.py`, `market_state.py`, `labeling.py`, `features.py`, `models.py`, `ml_eval.py`, `backtest.py`, `risk.py`, `forward.py`, `storage.py`, `signal_engine.py`, `server.py` |
 | Launcher | `StartPredictiveEngine.py` | Single command starts API + WebUI on fixed port 8089 |
-| WebUI | `webui/` | Vanilla HTML/CSS/JS, vendored Tailwind browser build, local SVG icons, fixed 2560x1440 layout; Decision Gauge with threshold band; Evaluation tab shows walk-forward folds, release gate, template comparison, ML calibration chart, ablation table and report JSON viewer; template dropdown in Settings |
-| EA Connector v0 | `PES_EA_Connector/Predictive_Engine_Connector.mq5` | Handshake, heartbeat, snapshot, signal polling (409/404), HUD, arrows/alerts only for `BUY`/`SELL` |
-| Config | `config/settings.yaml`, `config/templates/{trend_follow,mean_reversion,breakout,conservative,vol_regime_only}.json`, `config/sessions_default.json`, `config/ea_indicators.json` | `market_state` (L1), `backtest` (walk-forward + release gate) and `risk` (sizing/Monte Carlo/gate) sections |
-| Tests | `tests/` | `pytest` suite covering schemas, decision derivation (exhaustive truth table), config validation, API flow, gating, L0 data layer, L1 models, L2 labeling/features/backtest/gate, and Phase 5 risk/Monte Carlo/EV cost/outcome |
+| WebUI | `webui/` | Vanilla HTML/CSS/JS, vendored Tailwind browser build, local SVG icons, fixed 2560x1440 layout; Decision Gauge with threshold band; Evaluation tab shows walk-forward folds, release gate, template comparison, ML calibration chart, ablation table, Phase 6 Forward vs Backtest scoreboard and drift chart, and report JSON viewer; template dropdown in Settings |
+| EA Connector v0 | `PES_EA_Connector/Predictive_Engine_Connector.mq5` | Handshake, heartbeat, snapshot, signal polling (409/404), `received`/`expired` ACKs, HUD, arrows/alerts only for `BUY`/`SELL` |
+| Config | `config/settings.yaml`, `config/templates/{trend_follow,mean_reversion,breakout,conservative,vol_regime_only}.json`, `config/sessions_default.json`, `config/ea_indicators.json` | `market_state` (L1), `backtest` (walk-forward + release gate), `risk` (sizing/Monte Carlo/gate) and `forward` (scoreboard/drift/under_review) sections |
+| Tests | `tests/` | `pytest` suite covering schemas, decision derivation (exhaustive truth table), config validation, API flow, gating, L0 data layer, L1 models, L2 labeling/features/backtest/gate, Phase 5 risk/Monte Carlo/EV cost/outcome, and Phase 6 forward scoreboard/calibration drift/under_review |
 
-What Phase 5 does **not** do yet:
+What Phase 6 does **not** do yet:
 
+- The forward demo run itself (4-8 weeks or >= 200 signals on a demo MT5
+  account) is a manual Windows task; see `docs/MANUAL_TEST_WINDOWS.md`.
 - No live MT5 data feed. The engine runs on `FixtureFeed` in tests; the launcher
   uses MT5 when available.
-- The EA never trades; risk suggestions are advisory and the MQL5 HUD change has
-  not been compiled in CI (no MetaEditor on the build machine).
+- The EA never trades; risk suggestions are advisory and the MQL5 changes
+  (including Phase 6 ACKs) have not been compiled in CI (no MetaEditor on the
+  build machine).
 - The holdout segment is frozen by template + protocol key and reused from cache.
-- The scoreboard run (Phase 6) and news/OSINT features are not included.
+- News/OSINT features are not included.
 
 ## Requirements
 
@@ -111,7 +125,8 @@ Errors use one envelope: `{"error": {"code": "...", "message": "...", "fields": 
 | GET / PUT | `/api/v1/settings` | Read or update validated settings (host/port/`schema_version` read-only) |
 | GET | `/api/v1/templates` | Template registry summary with release status per template |
 | GET | `/api/v1/market-state/latest` | Latest L1 market state document (404 `NO_MARKET_STATE`) |
-| GET | `/api/v1/evaluation/summary` | L1 evaluation + walk-forward report, release gate and run status |
+| GET | `/api/v1/evaluation/summary` | L1 evaluation + walk-forward report, release gate, run status and Phase 6 `forward` report |
+| GET | `/api/v1/forward/summary` | Phase 6 forward demo report: scoreboard, calibration, rolling Brier drift vs OOS, `under_review` status, EA ACKs (`refresh=1` bypasses cache) |
 | POST | `/api/v1/evaluation/run` | Start the walk-forward evaluation for every template (202, 409 if running) |
 | GET | `/api/v1/logs` | Recent events (`limit`, `level`, `type`, `q`) |
 | GET | `/events` | Server-Sent Events stream of engine events |

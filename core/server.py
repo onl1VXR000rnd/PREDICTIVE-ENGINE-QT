@@ -167,7 +167,7 @@ def create_app(
     app = FastAPI(
         title=f"{ENGINE_NAME} API",
         version=ENGINE_VERSION,
-        description="Phase 3 API: L1 market state, L2 fast-cutter baselines, walk-forward evaluation and release gate.",
+        description="Phase 6 API: forward-test scoreboard, calibration drift vs OOS and model under_review status.",
         docs_url="/api/docs",
         redoc_url=None,
         openapi_url="/api/openapi.json",
@@ -444,8 +444,13 @@ def create_app(
             "available": doc is not None,
             "evaluation": doc,
             "walk_forward": walk_forward,
+            "forward": engine.forward_report(),
             "run": run,
         }
+
+    @app.get("/api/v1/forward/summary", tags=["evaluation"])
+    def get_forward_summary(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        return engine.forward_report(ttl_seconds=0.0 if refresh else 10.0)
 
     @app.get("/api/v1/models", tags=["evaluation"])
     def list_models() -> dict[str, Any]:
@@ -608,6 +613,7 @@ def create_app(
         doc["received_utc"] = format_utc(now)
         storage.write_ack(doc)
         ea.ack(doc, now=now)
+        engine.record_ack(doc)
         return {"ok": True}
 
     @app.get("/api/v1/ea/config", tags=["ea"])

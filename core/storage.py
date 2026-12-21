@@ -182,6 +182,29 @@ class Storage:
         with self._lock:
             _append_line(self.acks_path, json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n")
 
+    def read_acks(self) -> list[dict[str, Any]]:
+        """Semua ACK EA dari acks.jsonl (terlama -> terbaru); baris rusak dilewati."""
+
+        docs: list[dict[str, Any]] = []
+        if not self.acks_path.is_file():
+            return docs
+        with self._lock:
+            try:
+                with open(self.acks_path, "r", encoding="utf-8") as handle:
+                    for line in handle:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            doc = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(doc, dict):
+                            docs.append(doc)
+            except OSError:
+                return docs
+        return docs
+
     # ----------------------------------------------------------------- events
     def append_event(self, event: dict[str, Any]) -> None:
         with self._lock:
