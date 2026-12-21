@@ -23,10 +23,10 @@
     "cost_model": "spread_plus_commission"
   },
   "ml": {
-    "enabled": false,
-    "model": null,
-    "calibration": null,
-    "min_train_bars": 5000
+    "enabled": true,
+    "model": "lightgbm",
+    "calibration": "isotonic",
+    "min_train_bars": 500
   },
   "decision": {
     "theta_dir": 0.55,
@@ -43,7 +43,7 @@
     "vol_max_ratio": 3.0
   },
   "features": {
-    "include_ea_indicators": [],
+    "include_ea_indicators": ["rsi_14", "atr_14", "adx_14"],
     "include_regime": true
   },
   "status": "candidate"

@@ -1,4 +1,4 @@
-# PREDICTIVE ENGINE - pinned dependencies (Phase 3 - L2 Fast Cutter)
+# PREDICTIVE ENGINE - pinned dependencies (Phase 4 - L2+L3 Predictor & Confidence)
 # Tested on Python 3.13.3 (Windows x64 / Linux). Install with:  pip install -r requirements.txt
 # MetaTrader5 (Windows only) is optional at runtime: install it on Windows with
 #   pip install MetaTrader5
@@ -19,6 +19,9 @@ pyarrow==27.0.0
 # Phase 2 (L1 market state models)
 arch==9.0.0
 hmmlearn==0.3.3
+
+# Phase 4 (L3 meta-label ML)
+lightgbm==4.7.0
 
 # Development / test only
 pytest==9.2.0

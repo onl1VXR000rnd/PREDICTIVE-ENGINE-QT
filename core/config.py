@@ -289,6 +289,20 @@ class BacktestSettings(BaseModel):
     holdout_pf_min: float = Field(default=1.10, ge=0.0, le=10.0)
     holdout_sharpe_min: float = Field(default=0.0, ge=-10.0, le=10.0)
     ece_bins: int = Field(default=10, ge=2, le=50)
+    ml_min_rows: int = Field(default=80, ge=20, le=10000)
+    ml_calibration_fraction: float = Field(default=0.25, ge=0.05, le=0.5)
+    ml_min_isotonic_samples: int = Field(default=500, ge=20, le=100000)
+    ml_bootstrap_models: int = Field(default=4, ge=0, le=12)
+    ml_seed: int = Field(default=42, ge=0, le=2**31 - 1)
+    ml_ablation_enabled: bool = True
+
+    @field_validator("ml_min_isotonic_samples")
+    @classmethod
+    def _isotonic_within_min_rows(cls, value: int, info: ValidationInfo) -> int:
+        min_rows = info.data.get("ml_min_rows")
+        if min_rows is not None and value <= min_rows:
+            raise ValueError("ml_min_isotonic_samples must be > ml_min_rows")
+        return value
 
 
 class Settings(BaseModel):

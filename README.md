@@ -8,32 +8,37 @@ or modifies orders.**
 
 Full design: `docs/PREDICTIVE-ENGINE_BLUEPRINT.md`.
 
-## Current status: Phase 3 - L2 Fast Cutter
+## Current status: Phase 4 - L2+L3 Predictor & Confidence
 
-Phases 0-3 ship the contracts, the engine skeleton, the L0 data layer (Parquet +
+Phases 0-4 ship the contracts, the engine skeleton, the L0 data layer (Parquet +
 DuckDB bar store, FixtureFeed/MT5Feed, session calendar), the L1 market-state
-models (EWMA baseline, GJR-GARCH(1,1), 3-state Gaussian HMM, Kalman trend) and the
-L2 fast-cutter layer: triple-barrier labels, causal feature builder v1, the
-`trend_follow` baseline template, purge+embargo walk-forward backtest, release gate
-and JSON/CSV evaluation reports. A template only emits directional signals
-(`BUY`/`SELL`) when its walk-forward verdict is `VALIDATED`; otherwise the engine
-runs the `vol_regime_only` fallback and says so in `reasons`.
+models (EWMA baseline, GJR-GARCH(1,1), 3-state Gaussian HMM, Kalman trend), the
+L2 fast-cutter layer (triple-barrier labels, causal feature builder v1.1 with
+H1/H4 and EA indicator candidates, `trend_follow` baseline, purge+embargo
+walk-forward backtest, release gate, JSON/CSV reports) and the L3 confidence
+layer: meta-label ML (LightGBM 4.7.0 with logistic fallback), isotonic/Platt
+calibration, bootstrap uncertainty, out-of-sample feature-group ablation,
+model registry (`data/models/registry.json`) and automatic reasons. A template
+only emits directional signals (`BUY`/`SELL`) when its walk-forward verdict is
+`VALIDATED`; when ML is trained it must not lose to the baseline on OOS Brier
+and profit factor. Otherwise the engine runs the `vol_regime_only` fallback and
+says so in `reasons`.
 
 | Component | Path | Notes |
 |---|---|---|
 | Contract schemas (v1.0.0) | `schemas/*.schema.json` | `signal`, `ea_snapshot`, `broker_profile`, `event` |
-| Engine | `core/` | `config.py`, `contracts.py`, `decision.py`, `data_feed.py`, `bar_store.py`, `mt5_feed.py`, `broker_profile.py`, `market_state.py`, `labeling.py`, `features.py`, `backtest.py`, `storage.py`, `signal_engine.py`, `server.py` |
+| Engine | `core/` | `config.py`, `contracts.py`, `decision.py`, `data_feed.py`, `bar_store.py`, `mt5_feed.py`, `broker_profile.py`, `market_state.py`, `labeling.py`, `features.py`, `models.py`, `ml_eval.py`, `backtest.py`, `storage.py`, `signal_engine.py`, `server.py` |
 | Launcher | `StartPredictiveEngine.py` | Single command starts API + WebUI on fixed port 8089 |
-| WebUI | `webui/` | Vanilla HTML/CSS/JS, vendored Tailwind browser build, local SVG icons, fixed 2560x1440 layout; Evaluation tab shows walk-forward folds, release gate and template comparison; template dropdown in Settings |
+| WebUI | `webui/` | Vanilla HTML/CSS/JS, vendored Tailwind browser build, local SVG icons, fixed 2560x1440 layout; Decision Gauge with threshold band; Evaluation tab shows walk-forward folds, release gate, template comparison, ML calibration chart, ablation table and report JSON viewer; template dropdown in Settings |
 | EA Connector v0 | `PES_EA_Connector/Predictive_Engine_Connector.mq5` | Handshake, heartbeat, snapshot, signal polling (409/404), HUD, arrows/alerts only for `BUY`/`SELL` |
 | Config | `config/settings.yaml`, `config/templates/{trend_follow,vol_regime_only}.json`, `config/sessions_default.json`, `config/ea_indicators.json` | `market_state` (L1) and `backtest` (walk-forward + release gate) sections |
 | Tests | `tests/` | `pytest` suite covering schemas, decision derivation, config validation, API flow, gating, L0 data layer, L1 models, L2 labeling/features/backtest/gate |
 
-What Phase 3 does **not** do yet:
+What Phase 4 does **not** do yet:
 
 - No live MT5 data feed. The engine runs on `FixtureFeed` in tests; the launcher
   uses MT5 when available.
-- Meta-labeling / ML models (Phase 4), risk layer and Monte Carlo (Phase 5).
+- Risk layer and Monte Carlo (Phase 5).
 - The holdout segment is frozen by template + protocol key and reused from cache.
 
 ## Requirements

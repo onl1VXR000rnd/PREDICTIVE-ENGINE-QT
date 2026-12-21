@@ -101,3 +101,10 @@ backtest:                    # Phase 3 (L2): walk-forward purge+embargo + releas
   holdout_pf_min: 1.10       # gate: profit factor on frozen holdout
   holdout_sharpe_min: 0.0    # gate: daily Sharpe on frozen holdout
   ece_bins: 10               # reliability diagram / ECE bins
+  # Phase 4 (L3): meta-label ML overlay, calibration, uncertainty, ablation
+  ml_min_rows: 80            # minimum labelled rows to fit a meta-label model
+  ml_calibration_fraction: 0.25  # last share of training rows used for calibration
+  ml_min_isotonic_samples: 500   # below this, calibration falls back to Platt
+  ml_bootstrap_models: 4     # bootstrap members for Bayesian uncertainty
+  ml_seed: 42                # deterministic seed for training and bootstrap
+  ml_ablation_enabled: true  # drop feature groups that do not add OOS value

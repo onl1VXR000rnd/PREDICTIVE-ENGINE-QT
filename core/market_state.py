@@ -255,6 +255,7 @@ class KalmanTrend:
         x = np.array([float(y[0]), 0.0])
         P = np.array([[1.0, 0.0], [0.0, 1e-4]])
         zs = np.empty(len(y), dtype=float)
+        slopes = np.empty(len(y), dtype=float)
         for index in range(len(y)):
             if index > 0:
                 x = F @ x
@@ -267,6 +268,7 @@ class KalmanTrend:
             P = 0.5 * (P + P.T)
             slope_var = float(P[1, 1])
             zs[index] = float(x[1]) / math.sqrt(slope_var) if slope_var > _EPS else 0.0
+            slopes[index] = float(x[1]) * float(prices[index]) / pip_size if pip_size > 0 else 0.0
 
         level_price = float(math.exp(float(x[0])))
         last_price = float(prices[-1])
@@ -285,6 +287,7 @@ class KalmanTrend:
             "z_score": z_score,
             "regime": regime,
             "z_series": zs,
+            "slope_series": slopes,
         }
 
 

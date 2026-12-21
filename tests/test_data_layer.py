@@ -681,7 +681,7 @@ def test_price_features_are_causal_and_complete(feed):
     assert len(bars) == 300
     feats = build_price_features(bars, pip_size=0.01, timeframe_minutes=15)
     assert len(feats) == len(bars)
-    assert FEATURES_VERSION == "1.0.0"
+    assert FEATURES_VERSION == "1.1.0"
     assert set(feats[-1].keys()) == set(FEATURE_NAMES)
     for key in ("log_return_1", "rsi_14", "adx_14", "bb_percent_b", "ema_trend_dist_atr"):
         assert feats[-1][key] is not None
@@ -786,8 +786,9 @@ def test_run_walk_forward_rejects_noise_and_validates_trend(store, feed):
     assert noise["verdict"] != "VALIDATED"
     assert noise["release_gate"]["commission_known"] is False
     assert any("Commission is unknown" in w for w in noise["release_gate"]["warnings"])
-    assert noise["protocol"]["meta_label"] is None
-    assert noise["features"]["version"] == "1.0.0"
+    assert noise["protocol"]["meta_label"]["enabled"] is True
+    assert noise["protocol"]["meta_label"]["model"] == "lightgbm"
+    assert noise["features"]["version"] == "1.1.0"
     assert noise["holdout"]["evaluated"] is False
 
     trend_bars = _trending_bars()
@@ -930,3 +931,160 @@ def test_signal_overlay_requires_validated_template(store):
     assert fallback["validated"] is False
     assert fallback["direction"] == "UNCERTAIN"
     assert fallback["model_id"] == "stub_rule"
+
+
+def test_mtf_and_ea_features_are_causal_and_grouped():
+    import dataclasses
+
+    from core.features import (
+        EA_INDICATOR_SLOTS,
+        FEATURE_GROUPS,
+        FEATURE_NAMES,
+        attach_ea_features,
+        build_price_features,
+        feature_group_of,
+    )
+
+    bars = _trending_bars(420)
+    feats = build_price_features(bars, pip_size=0.01, timeframe_minutes=15)
+    assert set(feats[-1].keys()) == set(FEATURE_NAMES)
+    assert feats[-1]["mtf_h1_rsi_14"] is not None
+    assert feats[-1]["mtf_h4_rsi_14"] is not None
+    cut = 160
+    mutated = list(bars[: cut + 1]) + [
+        dataclasses.replace(b, open=b.open * 1.4, high=b.high * 1.4, low=b.low * 1.4, close=b.close * 1.4)
+        for b in bars[cut + 1 :]
+    ]
+    feats_mut = build_price_features(mutated, pip_size=0.01, timeframe_minutes=15)
+    for i in range(cut + 1):
+        assert feats[i] == feats_mut[i]
+    for group, names in FEATURE_GROUPS.items():
+        assert all(feature_group_of(n) == group for n in names)
+    row: dict[str, float] = {}
+    attach_ea_features(
+        row,
+        [{"name": "RSI_14", "v": 51.5}, {"name": "not_a_slot", "v": 3.0}, {"name": "adx_14", "v": None}],
+    )
+    assert row == {"ea_rsi_14": 51.5}
+    assert set(EA_INDICATOR_SLOTS) <= {n[3:] for n in FEATURE_NAMES if n.startswith("ea_")}
+
+
+def test_meta_pipeline_calibration_roundtrip_and_determinism():
+    from core.models import MetaPipeline, fit_meta_pipeline
+
+    rng = np.random.default_rng(3)
+    n = 900
+    base = rng.normal(size=(n, 3))
+    logits = 0.9 * base[:, 0] + 0.5 * base[:, 1] - 0.3
+    y = (rng.random(n) < 1.0 / (1.0 + np.exp(-logits))).astype(int)
+    names = ["a", "b", "c", "candidate_dir"]
+    X = np.column_stack([base, np.ones(n)])
+    kwargs = dict(
+        configured_model="logistic",
+        calibration="isotonic",
+        seed=11,
+        feature_names=names,
+        min_rows=60,
+        min_isotonic_samples=50,
+        bootstrap_models=0,
+        n_bins=10,
+    )
+    p1 = fit_meta_pipeline(X[:700], y[:700], **kwargs)
+    p2 = fit_meta_pipeline(X[:700], y[:700], **kwargs)
+    assert p1 is not None
+    pred1 = p1.predict_calibrated(X[700:])
+    np.testing.assert_allclose(pred1, p2.predict_calibrated(X[700:]))
+    clone = MetaPipeline.from_dict(p1.as_dict())
+    np.testing.assert_allclose(clone.predict_calibrated(X[700:]), pred1)
+    assert p1.model_id == p2.model_id
+
+    from core.models import Calibrator, binary_ece
+
+    rng2 = np.random.default_rng(13)
+    p_true = rng2.uniform(0.05, 0.95, size=600)
+    y_cal = (rng2.random(600) < p_true).astype(int)
+    p_bad = np.clip(p_true ** 2 + 0.05, 0.0, 1.0)
+    cal = Calibrator.fit("isotonic", p_bad[:400], y_cal[:400], min_isotonic_samples=50)
+    assert cal.method == "isotonic"
+    raw_ece = binary_ece(p_bad[400:], y_cal[400:], n_bins=10)["ece"]
+    cal_ece = binary_ece(cal.apply(p_bad[400:]), y_cal[400:], n_bins=10)["ece"]
+    assert cal_ece < raw_ece
+
+
+def test_lightgbm_pipeline_is_deterministic():
+    from core.models import fit_meta_pipeline
+
+    rng = np.random.default_rng(7)
+    n = 700
+    base = rng.normal(size=(n, 4))
+    cand = rng.integers(0, 2, size=n).astype(float)
+    logits = 1.2 * base[:, 0] - 0.8 * base[:, 1] + 0.5 * cand
+    y = (rng.random(n) < 1.0 / (1.0 + np.exp(-logits))).astype(int)
+    X = np.column_stack([base, cand])
+    kwargs = dict(
+        configured_model="lightgbm",
+        calibration="platt",
+        seed=5,
+        feature_names=["f0", "f1", "f2", "f3", "candidate_dir"],
+        min_rows=60,
+        min_rows_for_configured=100,
+        bootstrap_models=0,
+    )
+    p1 = fit_meta_pipeline(X[:600], y[:600], **kwargs)
+    p2 = fit_meta_pipeline(X[:600], y[:600], **kwargs)
+    assert p1 is not None and p1.implementation == "lightgbm"
+    np.testing.assert_allclose(
+        p1.predict_with_uncertainty(X[600:])[0], p2.predict_with_uncertainty(X[600:])[0]
+    )
+
+
+def test_model_registry_and_artifact_path(tmp_path):
+    from core.models import ModelRegistry, artifact_path
+
+    registry = ModelRegistry(tmp_path)
+    registry.upsert(
+        "trend_follow",
+        {"model_id": "meta_label_logistic_v0.1.0", "verdict": "VALIDATED", "data_hash": "abc"},
+    )
+    entries = {item["template_id"]: item for item in registry.entries()}
+    assert entries["trend_follow"]["model_id"] == "meta_label_logistic_v0.1.0"
+    assert (tmp_path / "models" / "registry.json").is_file()
+    assert artifact_path(tmp_path, "missing") == tmp_path / "models" / "missing_meta_model.json"
+
+
+def test_walk_forward_reports_ml_section_and_ablation(store):
+    from core.backtest import run_walk_forward
+    from core.features import FEATURE_NAMES
+    from core.labeling import CostModel
+
+    store.registry.load()
+    base_tpl = store.registry.templates["trend_follow"]
+    template = base_tpl.model_copy(
+        update={"ml": base_tpl.ml.model_copy(update={"min_train_bars": 5000})}
+    )
+    cfg = store.settings.backtest.model_copy(
+        update={"ml_min_rows": 40, "ml_bootstrap_models": 0, "ml_min_isotonic_samples": 50}
+    )
+    report = run_walk_forward(
+        bars=_trending_bars(1000),
+        template=template,
+        backtest_cfg=cfg,
+        market_cfg=store.settings.market_state,
+        symbol="XAUUSD",
+        timeframe="M15",
+        pip_size=0.01,
+        cost=CostModel(spread_pips=2.0),
+        generated_utc=ANCHOR_UTC,
+    )
+    ml = report["ml"]
+    assert ml["enabled"] is True
+    assert ml["configured_model"] == "lightgbm"
+    assert isinstance(report["ablation"], list)
+    if ml["trained"]:
+        assert set(ml["features_used"]) <= set(FEATURE_NAMES)
+        assert ml["calibration_summary"]["ece_calibrated"] is not None
+        assert report["ablation"]
+        assert all("kept" in row and "delta_bss" in row for row in report["ablation"])
+    else:
+        assert ml["reason"]
+    assert report["baseline_overall"]["n_trades"] >= 0

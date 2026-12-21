@@ -20,7 +20,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from core import ENGINE_VERSION, PHASE, SCHEMA_VERSION
 from core.backtest import EvaluationService, baseline_directions
@@ -30,14 +30,23 @@ from core.config import ConfigStore
 from core.contracts import format_offset, format_utc, tf_minutes, validate_document
 from core.data_feed import Bar, DataFeed, floor_utc
 from core.decision import derive_decision
+from core.features import FEATURES_VERSION, attach_ea_features, attach_l1_snapshot, build_price_features
 from core.labeling import atr_series
-from core.market_state import MarketStateAnalyzer, MarketStateStore, _settings_fingerprint
+from core.market_state import KalmanTrend, MarketStateAnalyzer, MarketStateStore, _settings_fingerprint
+from core.models import (
+    MODEL_VERSION,
+    build_model_matrix,
+    confidence_from_sigma,
+    top_feature_reasons,
+)
 from core.storage import Storage
+
+import numpy as np
 
 PHASE0_MODEL_ID = "stub_rule"
 PHASE0_MODEL_VERSION = "0.1.0"
 PHASE2_FEATURES_VERSION = "1.0.0-l1"
-PHASE3_FEATURES_VERSION = "1.0.0-p3"
+PHASE3_FEATURES_VERSION = "1.1.0-p3"
 VALIDATED_BASELINES = ("trend_follow",)
 
 
@@ -549,6 +558,98 @@ class SignalEngine:
     def latest_walk_forward(self) -> dict[str, Any]:
         return self.evaluation.latest()
 
+    def _meta_overlay(
+        self,
+        *,
+        template: Any,
+        report: dict[str, Any],
+        bars: Sequence[Any],
+        candidate: str,
+        timeframe: str,
+        pip_size: float,
+        market_doc: dict[str, Any] | None,
+        snapshot: dict[str, Any] | None,
+        settings: Any,
+    ) -> dict[str, Any] | None:
+        """Apply the validated meta-label artifact to the live candidate (Phase 4)."""
+
+        ml = report.get("ml") if isinstance(report, dict) else None
+        if not isinstance(ml, dict) or not ml.get("trained"):
+            return None
+        loader = getattr(self.evaluation, "load_meta_artifact", None)
+        pipeline = None
+        if callable(loader):
+            try:
+                pipeline = loader(template.id)
+            except Exception:
+                pipeline = None
+        if pipeline is None:
+            return None
+        names = list(getattr(pipeline, "feature_names", []) or [])
+        if not names or names[-1] != "candidate_dir":
+            return None
+        base_names = names[:-1]
+        try:
+            closes = [float(b.close) for b in bars]
+            kf = KalmanTrend(
+                q_level=float(settings.market_state.kalman_q_level),
+                q_slope=float(settings.market_state.kalman_q_slope),
+                r_obs=float(settings.market_state.kalman_r_obs),
+                z_threshold=float(settings.market_state.kalman_z_threshold),
+            )
+            kalman = kf.run(np.asarray(closes, dtype=float), pip_size)
+            features = build_price_features(
+                bars,
+                pip_size=pip_size,
+                timeframe_minutes=tf_minutes(timeframe),
+                kalman_z=[float(v) for v in kalman["z_series"]],
+                kalman_slope=[float(v) for v in kalman["slope_series"]],
+                params=dict(template.baseline.params),
+            )
+            if not features:
+                return None
+            row = features[-1]
+            attach_l1_snapshot(row, market_doc)
+            indicators = snapshot.get("indicators") if isinstance(snapshot, dict) else None
+            if isinstance(indicators, list):
+                attach_ea_features(row, indicators)
+            X = build_model_matrix([row], [candidate], base_names)
+            p_arr, sigma_arr = pipeline.predict_with_uncertainty(X)
+            p_meta = float(np.atleast_1d(p_arr)[0])
+            sigma = float(np.atleast_1d(sigma_arr)[0])
+        except Exception:
+            return None
+        q = ml.get("q_opposite") or {}
+        q_opp = float(q.get(candidate, 0.5))
+        q_opp = min(max(q_opp, 0.0), 1.0)
+        if candidate == "UP":
+            probs = {"up": p_meta, "down": (1.0 - p_meta) * q_opp, "neutral": (1.0 - p_meta) * (1.0 - q_opp)}
+        else:
+            probs = {"up": (1.0 - p_meta) * q_opp, "down": p_meta, "neutral": (1.0 - p_meta) * (1.0 - q_opp)}
+        theta = float(template.decision.theta_dir)
+        direction = candidate if p_meta >= theta else "UNCERTAIN"
+        try:
+            importance = pipeline.feature_importance
+            top = top_feature_reasons(importance, limit=2)
+            importance_doc = {k: round(float(v), 6) for k, v in importance.items()}
+        except Exception:
+            top = []
+            importance_doc = {}
+        return {
+            "model_id": pipeline.model_id,
+            "model_version": MODEL_VERSION,
+            "implementation": pipeline.implementation,
+            "calibration": pipeline.calibration_method,
+            "p_meta": round(p_meta, 4),
+            "sigma": round(sigma, 4),
+            "confidence": round(confidence_from_sigma(sigma), 4),
+            "probability": {k: round(float(v), 4) for k, v in probs.items()},
+            "direction": direction,
+            "top_reasons": top,
+            "feature_importance": importance_doc,
+            "features_version": FEATURES_VERSION,
+        }
+
     def _template_overlay(
         self,
         *,
@@ -561,6 +662,7 @@ class SignalEngine:
         spread_pips: float,
         settings: Any,
         market_doc: dict[str, Any] | None,
+        snapshot: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Baseline+probability overlay; falls back to vol_regime_only unless VALIDATED."""
 
@@ -634,6 +736,26 @@ class SignalEngine:
                 "neutral": round(neutral / total, 4),
             }
             direction = candidate
+            confidence_value = max(probs["up"], probs["down"])
+            ml_info = SignalEngine._meta_overlay(
+                self,
+                template=template,
+                report=report,
+                bars=bars,
+                candidate=candidate,
+                timeframe=timeframe,
+                pip_size=pip_size,
+                market_doc=market_doc,
+                snapshot=snapshot,
+                settings=settings,
+            )
+            if ml_info is not None:
+                probs = dict(ml_info["probability"])
+                direction = str(ml_info["direction"])
+                confidence_value = float(ml_info["confidence"])
+                overlay["model_id"] = str(ml_info["model_id"])
+                overlay["model_version"] = str(ml_info["model_version"])
+                overlay["ml"] = ml_info
             p_fav = probs["up"] if candidate == "UP" else probs["down"]
             p_adv = probs["down"] if candidate == "UP" else probs["up"]
             tp_pips = float(template.labeling.k_tp) * atr_pips
@@ -647,7 +769,7 @@ class SignalEngine:
             overlay.update(
                 direction=direction,
                 probability=probs,
-                confidence=round(max(probs["up"], probs["down"]), 4),
+                confidence=round(confidence_value, 4),
                 p_tp_before_sl=round(p_fav, 4),
                 ev_net_pips=round(ev_net_pips, 4),
                 ev_net={
@@ -821,9 +943,9 @@ class SignalEngine:
             now = (now or self._clock()).astimezone(timezone.utc)
             settings = self.store.settings
             template = self.store.registry.get(settings.strategy.template)
-            if template.baseline.type != "vol_regime_only":
+            if template.baseline.type not in ("vol_regime_only", *VALIDATED_BASELINES):
                 raise RuntimeError(
-                    f"baseline '{template.baseline.type}' is not implemented in Phase 0"
+                    f"baseline '{template.baseline.type}' is not implemented"
                 )
 
             symbol = settings.symbol.symbol
@@ -998,6 +1120,7 @@ class SignalEngine:
                     spread_pips=spread_pips,
                     settings=settings,
                     market_doc=market_doc,
+                    snapshot=snapshot,
                 )
             probability = dict(overlay["probability"])
             confidence = float(overlay["confidence"])
@@ -1038,6 +1161,16 @@ class SignalEngine:
                     f"Spread {spread_pips:.2f} pips is within the {risk.spread_max_pips:.2f} pips limit; "
                     f"{bars_available} bars available (required {bars_required})."
                 )
+                ml_info = overlay.get("ml")
+                if isinstance(ml_info, dict):
+                    reasons.append(
+                        f"Meta-label {ml_info.get('implementation')} model {ml_info.get('model_id')} "
+                        f"({ml_info.get('calibration')} calibration): p_meta={ml_info.get('p_meta')}, "
+                        f"sigma={ml_info.get('sigma')}, confidence={ml_info.get('confidence')}; "
+                        f"direction {ml_info.get('direction')} at theta_dir={template.decision.theta_dir}."
+                    )
+                    for extra in (ml_info.get("top_reasons") or []):
+                        reasons.append(f"Meta-label driver: {extra}")
                 if market_doc is not None and market_doc.get("volatility") and market_doc.get("regime"):
                     vol = market_doc["volatility"]
                     reg = market_doc["regime"]
@@ -1054,6 +1187,7 @@ class SignalEngine:
                 reasons = list(status_reasons) + [
                     "No directional signal is emitted while the status gate is not OK."
                 ]
+            reasons = reasons[:5]
 
             # ------------------------------------------------------- identity
             bar_close_iso = format_utc(bar_close)

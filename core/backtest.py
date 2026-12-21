@@ -6,8 +6,11 @@ Protocol (blueprint section 9):
   block and the following test block there are `purge_bars` (= label horizon)
   plus `embargo_bars` bars without labels, so no training label can overlap a
   test bar and no test bar touches the next training window
-- probabilities come from historical frequencies only (training data of the
-  fold); meta-labeling is not part of Phase 3 (meta_label stays null)
+- baseline probabilities come from historical frequencies of the training fold;
+  when the template enables ML (Phase 4), a meta-label pipeline is trained per
+  fold on purged training rows, calibrated on a tail of the training rows, and
+  mapped back to the three-class distribution; feature groups are ablated
+  out-of-sample and the ML variant is compared fairly against the baseline
 - release gate criteria: >= 30 OOS trades, PF >= 1.15, daily Sharpe >= 0.5,
   max DD <= 10% at 0.5% risk/trade, win rate >= base rate, positive average
   trade after costs, holdout PF >= 1.10 and Sharpe > 0
@@ -27,7 +30,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -50,8 +53,24 @@ from core.labeling import (
     resolve_trade,
 )
 from core.market_state import KalmanTrend
+from core.ml_eval import (
+    ablation_groups,
+    base_feature_names,
+    evaluate_ml_folds,
+    final_pipeline,
+    predict_segment_probs,
+)
+from core.features import feature_group_of
+from core.models import (
+    MODEL_VERSION,
+    MetaPipeline,
+    ModelRegistry,
+    artifact_path,
+    save_artifact,
+    top_feature_reasons,
+)
 
-EVALUATION_SCHEMA_VERSION = "1.0.0"
+EVALUATION_SCHEMA_VERSION = "1.1.0"
 SUPPORTED_BASELINES = ("trend_follow", "vol_regime_only")
 _CLASS_OF_LABEL = {1: 0, -1: 1, 0: 2}
 _EPS = 1e-12
@@ -271,6 +290,8 @@ def _evaluate_segment(
     risk_frac: float,
     horizon_bars: int,
     fold_tag: int | str,
+    prob_by_index: Mapping[int, list[float]] | None = None,
+    min_prob: float = 0.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     samples: list[dict[str, Any]] = []
     trades: list[dict[str, Any]] = []
@@ -282,11 +303,17 @@ def _evaluate_segment(
             continue
         n_tested += 1
         candidate = candidates[i]
-        probs = _prob_for(candidate, base, cond)
+        probs = prob_by_index.get(i) if prob_by_index else None
+        if probs is None:
+            probs = _prob_for(candidate, base, cond)
         y = _CLASS_OF_LABEL[lab.label]
         samples.append({"p": probs, "base": list(base), "y": y})
         if candidate not in ("UP", "DOWN") or i <= busy_until:
             continue
+        if min_prob > 0.0:
+            p_fav = float(probs[0]) if candidate == "UP" else float(probs[1])
+            if p_fav < min_prob - 1e-12:
+                continue
         direction = 1 if candidate == "UP" else -1
         outcome = resolve_trade(
             entry_price=closes[i],
@@ -610,7 +637,16 @@ def run_walk_forward(
             "cost_model": template.labeling.cost_model,
             "cost": cost.as_dict(),
             "holdout_key": hkey,
-            "meta_label": None,
+            "meta_label": (
+                {
+                    "enabled": True,
+                    "model": template.ml.model,
+                    "calibration": template.ml.calibration,
+                    "min_train_bars": int(template.ml.min_train_bars),
+                }
+                if getattr(template, "ml", None) is not None and template.ml.enabled
+                else None
+            ),
         },
         "dataset": {
             "bars": int(n),
@@ -638,6 +674,7 @@ def run_walk_forward(
     lows = [float(b.low) for b in ordered]
     labels = label_series(highs, lows, closes, pip_size, label_cfg)
     candidates = baseline_directions(template, ordered, market_cfg, pip_size=pip_size)
+    features: list[dict[str, Any]] | None = None
     try:
         kf = KalmanTrend(
             q_level=float(market_cfg.kalman_q_level),
@@ -645,12 +682,15 @@ def run_walk_forward(
             r_obs=float(market_cfg.kalman_r_obs),
             z_threshold=float(market_cfg.kalman_z_threshold),
         )
-        kz = kf.run(np.asarray(closes, dtype=float), pip_size)["z_series"]
+        kalman_run = kf.run(np.asarray(closes, dtype=float), pip_size)
+        kz = kalman_run["z_series"]
+        slope = kalman_run.get("slope_series")
         features = build_price_features(
             ordered,
             pip_size=pip_size,
             timeframe_minutes=tf_minutes(timeframe),
             kalman_z=[float(v) for v in kz],
+            kalman_slope=[float(v) for v in slope] if slope is not None else None,
             params=dict(template.baseline.params),
         )
         report["features"]["latest"] = {k: _r(v, 6) for k, v in features[-1].items()}
@@ -739,11 +779,226 @@ def run_walk_forward(
 
     overall_base = _base_rates(labels, 0, dev_end)
     overall_cond = _conditional_rates(labels, candidates, 0, dev_end, overall_base)
-    overall = _cell_metrics(all_samples, all_trades, n_tested_total, n_bins)
-    overall["base_rate"] = _r((overall_base[0] + overall_base[1]) / 2.0, 4)
-    overall["folds"] = len(report["folds"])
+    baseline_overall = _cell_metrics(all_samples, all_trades, n_tested_total, n_bins)
+    baseline_overall["base_rate"] = _r((overall_base[0] + overall_base[1]) / 2.0, 4)
+    baseline_overall["folds"] = len(report["folds"])
+    report["baseline_overall"] = baseline_overall
+    overall = baseline_overall
+
+    # ---------------------------------------------- Phase 4: meta-label ML overlay
+    def _delta(a: Any, b: Any) -> float | None:
+        if a is None or b is None:
+            return None
+        return float(a) - float(b)
+
+    ml_cfg = getattr(template, "ml", None)
+    ml_enabled = bool(ml_cfg is not None and ml_cfg.enabled)
+    ml_doc: dict[str, Any] = {
+        "enabled": ml_enabled,
+        "configured_model": getattr(ml_cfg, "model", None) if ml_cfg else None,
+        "configured_calibration": getattr(ml_cfg, "calibration", None) if ml_cfg else None,
+        "model_version": MODEL_VERSION,
+        "model_id": None,
+        "implementation": None,
+        "calibration": None,
+        "trained": False,
+        "reason": None,
+        "folds": [],
+        "calibration_summary": {},
+        "feature_importance": {},
+        "top_reasons": [],
+        "features_used": [],
+        "features_dropped": [],
+        "ablation": [],
+        "vs_baseline": {},
+        "q_opposite": {},
+        "notes": [],
+        "artifact": None,
+    }
+    report["ml"] = ml_doc
+    report["ablation"] = []
+    primary_overall = baseline_overall
+    primary_trades = all_trades
+    primary_samples = all_samples
+    n_tested_primary = n_tested_total
+    ml_pipeline: MetaPipeline | None = None
+    ml_feature_names: list[str] = []
+    theta_dir = float(template.decision.theta_dir)
+
+    if ml_enabled and features:
+        feature_names = base_feature_names(template.features.include_ea_indicators)
+        segment_args: dict[str, Any] = dict(
+            labels=labels,
+            candidates=candidates,
+            features=features,
+            bars=ordered,
+            highs=highs,
+            lows=lows,
+            closes=closes,
+            pip_size=pip_size,
+            cost=cost,
+            risk_frac=risk_frac,
+            horizon_bars=int(template.horizon_bars),
+            theta_dir=theta_dir,
+            template=template,
+            backtest_cfg=backtest_cfg,
+            base_rates_fn=_base_rates,
+            cond_rates_fn=_conditional_rates,
+            evaluate_segment=_evaluate_segment,
+        )
+        full_run = evaluate_ml_folds(folds=folds, feature_names=feature_names, **segment_args)
+        if full_run["trained_folds"] == 0:
+            ml_doc["reason"] = "not enough labelled rows in any fold (need >= ml_min_rows with both classes)"
+            ml_doc["folds"] = full_run["folds"]
+        else:
+            full_metrics = _cell_metrics(full_run["samples"], full_run["trades"], full_run["n_tested"], n_bins)
+            ablation_rows: list[dict[str, Any]] = []
+            dropped_groups: set[str] = set()
+            groups = ablation_groups(feature_names)
+            if bool(backtest_cfg.ml_ablation_enabled):
+                for group, names in groups.items():
+                    remaining = [name for name in feature_names if name not in names]
+                    if not remaining:
+                        continue
+                    without = evaluate_ml_folds(
+                        folds=folds, feature_names=remaining, bootstrap_models=0, **segment_args
+                    )
+                    if without["trained_folds"] == 0:
+                        ablation_rows.append(
+                            {
+                                "group": group,
+                                "n_features": len(names),
+                                "features": list(names),
+                                "kept": True,
+                                "note": "not trainable without group",
+                            }
+                        )
+                        continue
+                    wm = _cell_metrics(without["samples"], without["trades"], without["n_tested"], n_bins)
+                    delta_bss = _delta(full_metrics.get("brier_skill_score"), wm.get("brier_skill_score"))
+                    delta_pf = _delta(full_metrics.get("profit_factor"), wm.get("profit_factor"))
+                    delta_brier = _delta(wm.get("brier"), full_metrics.get("brier"))
+                    kept = delta_bss is not None and delta_bss > 0.0
+                    if not kept:
+                        dropped_groups.add(group)
+                    ablation_rows.append(
+                        {
+                            "group": group,
+                            "n_features": len(names),
+                            "features": list(names),
+                            "delta_bss": None if delta_bss is None else _r(delta_bss, 6),
+                            "delta_pf": None if delta_pf is None else _r(delta_pf, 6),
+                            "delta_brier": None if delta_brier is None else _r(delta_brier, 6),
+                            "full_bss": full_metrics.get("brier_skill_score"),
+                            "without_bss": wm.get("brier_skill_score"),
+                            "kept": bool(kept),
+                        }
+                    )
+            primary_features = (
+                [name for name in feature_names if feature_group_of(name) not in dropped_groups]
+                if dropped_groups
+                else list(feature_names)
+            )
+            if dropped_groups and primary_features and primary_features != feature_names:
+                primary_run = evaluate_ml_folds(folds=folds, feature_names=primary_features, **segment_args)
+            else:
+                primary_run = full_run
+                if dropped_groups:
+                    ml_doc["notes"].append("Every group was flagged as non-contributing; full feature set kept.")
+            primary_feature_names = primary_features if primary_run is not full_run else list(feature_names)
+            ml_metrics = _cell_metrics(primary_run["samples"], primary_run["trades"], primary_run["n_tested"], n_bins)
+            ml_metrics["base_rate"] = _r((overall_base[0] + overall_base[1]) / 2.0, 4)
+            ml_metrics["folds"] = len(report["folds"])
+            base_pf = baseline_overall.get("profit_factor")
+            ml_pf = ml_metrics.get("profit_factor")
+            if base_pf is not None and ml_pf is not None:
+                pf_ok = float(ml_pf) >= float(base_pf)
+            else:
+                pf_ok = ml_pf is not None or base_pf is None
+            brier_ok = (
+                ml_metrics.get("brier") is not None
+                and baseline_overall.get("brier") is not None
+                and float(ml_metrics["brier"]) <= float(baseline_overall["brier"]) + 1e-12
+            )
+            beats_baseline = bool(brier_ok and pf_ok and len(primary_run["trades"]) > 0)
+            vs_baseline = {
+                "beats_baseline": beats_baseline,
+                "delta_brier": _delta(ml_metrics.get("brier"), baseline_overall.get("brier")),
+                "delta_bss": _delta(ml_metrics.get("brier_skill_score"), baseline_overall.get("brier_skill_score")),
+                "delta_pf": _delta(ml_metrics.get("profit_factor"), baseline_overall.get("profit_factor")),
+                "delta_win_rate": _delta(ml_metrics.get("win_rate"), baseline_overall.get("win_rate")),
+                "baseline": {
+                    k: baseline_overall.get(k)
+                    for k in ("n_trades", "brier", "brier_skill_score", "profit_factor", "win_rate", "sharpe")
+                },
+                "ml": {
+                    k: ml_metrics.get(k)
+                    for k in ("n_trades", "brier", "brier_skill_score", "profit_factor", "win_rate", "sharpe")
+                },
+            }
+            for key in ("delta_brier", "delta_bss", "delta_pf", "delta_win_rate"):
+                if vs_baseline[key] is not None:
+                    vs_baseline[key] = _r(vs_baseline[key], 6)
+
+            def _q_opposite(direction: str) -> float:
+                arr = overall_cond.get(direction)
+                if not arr or len(arr) < 3:
+                    return 0.5
+                opp = float(arr[1]) if direction == "UP" else float(arr[0])
+                neu = float(arr[2])
+                denom = opp + neu
+                return opp / denom if denom > _EPS else 0.5
+
+            ml_doc.update(
+                {
+                    "trained": True,
+                    "folds": primary_run["folds"],
+                    "calibration_summary": primary_run["calibration_summary"],
+                    "features_used": primary_feature_names,
+                    "features_dropped": sorted(dropped_groups),
+                    "ablation": ablation_rows,
+                    "vs_baseline": vs_baseline,
+                    "metrics": ml_metrics,
+                    "q_opposite": {"UP": _r(_q_opposite("UP"), 6), "DOWN": _r(_q_opposite("DOWN"), 6)},
+                }
+            )
+            trained_folds = [f for f in primary_run["folds"] if f.get("trained")]
+            if trained_folds:
+                ml_doc["model_id"] = trained_folds[-1].get("model_id")
+                ml_doc["implementation"] = trained_folds[-1].get("implementation")
+                ml_doc["calibration"] = trained_folds[-1].get("calibration")
+            report["ablation"] = ablation_rows
+            primary_overall = ml_metrics
+            primary_trades = primary_run["trades"]
+            primary_samples = primary_run["samples"]
+            n_tested_primary = primary_run["n_tested"]
+            final_pipe = final_pipeline(
+                labels=labels,
+                candidates=candidates,
+                features=features,
+                dev_end=dev_end,
+                feature_names=primary_feature_names,
+                template=template,
+                backtest_cfg=backtest_cfg,
+            )
+            if final_pipe is not None:
+                ml_pipeline = final_pipe
+                ml_feature_names = primary_feature_names
+                ml_doc["artifact"] = final_pipe.as_dict()
+                ml_doc["model_id"] = final_pipe.model_id
+                ml_doc["implementation"] = final_pipe.implementation
+                ml_doc["calibration"] = final_pipe.calibration_method
+                importance = final_pipe.feature_importance
+                ml_doc["feature_importance"] = {k: _r(v, 6) for k, v in importance.items()}
+                ml_doc["top_reasons"] = top_feature_reasons(importance, limit=3)
+            else:
+                ml_doc["notes"].append("Final deployable model could not be fit on development rows; live overlay stays baseline.")
+            if not beats_baseline:
+                ml_doc["notes"].append("ML variant did not beat the baseline on OOS Brier and profit factor; release gate rejects it.")
+
+    overall = primary_overall
     report["overall"] = overall
-    report["equity_curve"] = _chain_equity(all_trades)
+    report["equity_curve"] = _chain_equity(primary_trades)
     report["probabilities_for_live"] = {
         "source": "oos_conditional_frequency",
         "UP": {
@@ -768,7 +1023,7 @@ def run_walk_forward(
     }
 
     # ------------------------------------------------------------ release gate
-    trades_dev = len(all_trades)
+    trades_dev = len(primary_trades)
     criteria = [
         _criterion("oos_trades", "OOS trades (development)", trades_dev, ">=", backtest_cfg.min_trades_dev, "development"),
         _criterion("profit_factor", "Profit factor (development)", overall["profit_factor"], ">=", backtest_cfg.pf_min_dev, "development"),
@@ -784,6 +1039,31 @@ def run_walk_forward(
         ),
         _criterion("avg_trade", "Average net trade pips (development)", overall["avg_trade_pips"], ">", backtest_cfg.avg_trade_min_pips, "development"),
     ]
+    if ml_doc["trained"]:
+        beats = bool((ml_doc.get("vs_baseline") or {}).get("beats_baseline"))
+        criteria.append(
+            _criterion(
+                "ml_vs_baseline",
+                "ML variant beats baseline (OOS Brier and profit factor)",
+                1 if beats else 0,
+                ">=",
+                1,
+                "development",
+                note=None if beats else "ML did not beat the baseline fairly; rejected",
+            )
+        )
+    elif ml_enabled:
+        criteria.append(
+            _criterion(
+                "ml_vs_baseline",
+                "ML variant beats baseline (OOS Brier and profit factor)",
+                1,
+                ">=",
+                1,
+                "development",
+                note=f"ML not trained ({ml_doc.get('reason') or 'fallback'}); baseline evaluated as primary",
+            )
+        )
     dev_all_pass = all(c["passed"] for c in criteria)
     insufficient = (
         len(report["folds"]) == 0
@@ -802,6 +1082,21 @@ def run_walk_forward(
         elif dev_end < n - 10:
             h_base = _base_rates(labels, 0, dev_end, exit_before=dev_end)
             h_cond = _conditional_rates(labels, candidates, 0, dev_end, h_base, exit_before=dev_end)
+            h_prob_by_index: dict[int, list[float]] | None = None
+            h_min_prob = 0.0
+            if ml_pipeline is not None and features:
+                h_prob_by_index, _, _, _ = predict_segment_probs(
+                    ml_pipeline,
+                    ml_feature_names,
+                    labels=labels,
+                    candidates=candidates,
+                    features=features,
+                    start=dev_end,
+                    end=n,
+                    base=h_base,
+                    cond=h_cond,
+                )
+                h_min_prob = theta_dir
             h_samples, h_trades, h_tested = _evaluate_segment(
                 labels=labels,
                 candidates=candidates,
@@ -818,6 +1113,8 @@ def run_walk_forward(
                 risk_frac=risk_frac,
                 horizon_bars=int(template.horizon_bars),
                 fold_tag="holdout",
+                prob_by_index=h_prob_by_index,
+                min_prob=h_min_prob,
             )
             h_metrics = _cell_metrics(h_samples, h_trades, h_tested, n_bins)
             h_metrics["base_rate"] = _r((h_base[0] + h_base[1]) / 2.0, 4)
@@ -972,15 +1269,44 @@ def comparison_csv(latest: dict[str, Any]) -> str:
         "brier",
         "brier_skill_score",
         "ece",
+        "ml_model_id",
+        "ml_trained",
+        "ml_beats_baseline",
     ]
     rows = list(latest.get("comparison") or [])
     return _to_csv(rows, columns)
+
+
+def ablation_rows(report: dict[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for item in report.get("ablation") or []:
+        rows.append(
+            {
+                "group": item.get("group"),
+                "n_features": item.get("n_features"),
+                "delta_bss": item.get("delta_bss"),
+                "delta_pf": item.get("delta_pf"),
+                "delta_brier": item.get("delta_brier"),
+                "kept": item.get("kept"),
+                "note": item.get("note", ""),
+            }
+        )
+    return rows
+
+
+def ablation_csv(report: dict[str, Any]) -> str:
+    return _to_csv(
+        ablation_rows(report),
+        ["group", "n_features", "delta_bss", "delta_pf", "delta_brier", "kept", "note"],
+    )
 
 
 def comparison_rows(reports: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for tid, report in reports.items():
         overall = report.get("overall") or {}
+        ml = report.get("ml") or {}
+        vs = ml.get("vs_baseline") or {}
         rows.append(
             {
                 "template_id": tid,
@@ -994,6 +1320,9 @@ def comparison_rows(reports: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
                 "brier": overall.get("brier"),
                 "brier_skill_score": overall.get("brier_skill_score"),
                 "ece": overall.get("ece"),
+                "ml_model_id": ml.get("model_id"),
+                "ml_trained": ml.get("trained"),
+                "ml_beats_baseline": vs.get("beats_baseline"),
             }
         )
     return rows
@@ -1172,6 +1501,13 @@ class EvaluationService:
             self._state["progress"] = max(0, min(100, int(pct)))
             self._state["stage"] = stage
 
+    def load_meta_artifact(self, template_id: str) -> MetaPipeline | None:
+        """Load the deployable meta-label artifact saved for a template, if any."""
+
+        from core.models import load_artifact
+
+        return load_artifact(self.data_dir, template_id)
+
     def run_all(self) -> dict[str, Any]:
         settings = self.store.settings
         symbol = settings.symbol.symbol
@@ -1212,6 +1548,44 @@ class EvaluationService:
                 "trades_csv": f"data/evaluation/{tid}_trades.csv",
                 "release_gate_csv": f"data/evaluation/{tid}_release_gate.csv",
             }
+            ml_section = report.get("ml") if isinstance(report.get("ml"), dict) else None
+            artifact_doc = ml_section.pop("artifact", None) if ml_section else None
+            if ml_section is not None and artifact_doc is not None:
+                try:
+                    pipeline = MetaPipeline.from_dict(artifact_doc)
+                    save_artifact(self.data_dir, tid, pipeline)
+                    rel_artifact = f"data/models/{tid}_meta_model.json"
+                    ml_section["artifact_file"] = rel_artifact
+                    report["artifacts"]["meta_model"] = rel_artifact
+                    registry = ModelRegistry(self.data_dir)
+                    entry = {
+                        "template_id": tid,
+                        "template_version": template.version,
+                        "model_id": ml_section.get("model_id"),
+                        "model_version": ml_section.get("model_version") or MODEL_VERSION,
+                        "implementation": ml_section.get("implementation"),
+                        "features_version": report.get("features", {}).get("version"),
+                        "calibration": ml_section.get("calibration"),
+                        "data_hash": report.get("dataset", {}).get("data_hash"),
+                        "trained_utc": format_utc(now),
+                        "verdict": report.get("verdict"),
+                        "metrics": {
+                            "brier": (ml_section.get("metrics") or {}).get("brier"),
+                            "brier_skill_score": (ml_section.get("metrics") or {}).get("brier_skill_score"),
+                            "ece": (ml_section.get("metrics") or {}).get("ece"),
+                        },
+                        "vs_baseline": ml_section.get("vs_baseline"),
+                        "ablation_kept": [r.get("group") for r in (report.get("ablation") or []) if r.get("kept")],
+                        "ablation_dropped": list(ml_section.get("features_dropped") or []),
+                    }
+                    registry.upsert(tid, entry)
+                except Exception as exc:  # pragma: no cover - defensive
+                    if ml_section is not None:
+                        ml_section["notes"] = list(ml_section.get("notes") or []) + [
+                            f"Model artifact could not be saved: {type(exc).__name__}: {exc}"
+                        ]
+            if report.get("ablation"):
+                report["artifacts"]["ablation_csv"] = f"data/evaluation/{tid}_ablation.csv"
             holdout = report.get("holdout") or {}
             if holdout.get("evaluated") and not holdout.get("from_cache") and holdout.get("cache_key"):
                 self._holdout_cache[holdout["cache_key"]] = holdout
@@ -1221,6 +1595,7 @@ class EvaluationService:
             atomic_write_text(self.root / f"{tid}_fold_metrics.csv", fold_metrics_csv(report))
             atomic_write_text(self.root / f"{tid}_trades.csv", _to_csv(trades_rows(report), _TRADE_COLUMNS))
             atomic_write_text(self.root / f"{tid}_release_gate.csv", release_gate_csv(report))
+            atomic_write_text(self.root / f"{tid}_ablation.csv", ablation_csv(report))
             artifacts[tid] = report["artifacts"]
         if cache_dirty:
             self._save_holdout_cache()

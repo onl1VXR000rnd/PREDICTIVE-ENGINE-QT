@@ -13,7 +13,7 @@ def test_health(client):
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "ok"
-    assert body["phase"] == 3
+    assert body["phase"] == 4
     assert body["schema_version"] == "1.0.0"
     assert body["service"] == "PREDICTIVE ENGINE"
 
@@ -401,3 +401,12 @@ def test_settings_template_switch_updates_active(client):
     r = client.put("/api/v1/settings", json=bad)
     assert r.status_code == 422
     assert "strategy.template" in r.json()["error"]["fields"]
+
+
+def test_models_endpoint_lists_registry(client):
+    r = client.get("/api/v1/models")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["schema_version"] == "1.0.0"
+    assert isinstance(body["models"], list)
+    assert body["available"] is bool(body["models"])

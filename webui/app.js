@@ -568,7 +568,9 @@
 
     function probRow(label, value, cls, threshold) {
       return '<div class="prob-row"><span>' + label + '</span>' +
-        '<div class="prob-track"><div class="prob-fill ' + cls + '" data-width="' + (value * 100).toFixed(1) + '"></div>' +
+        '<div class="prob-track">' +
+        (threshold ? '<span class="prob-band" style="left:' + thetaPct.toFixed(1) + '%;width:' + (100 - thetaPct).toFixed(1) + '%" title="threshold band (' + thetaDir + ' .. 1.00)"></span>' : '') +
+        '<div class="prob-fill ' + cls + '" data-width="' + (value * 100).toFixed(1) + '"></div>' +
         (threshold ? '<span class="prob-threshold" style="left:' + thetaPct.toFixed(1) + '%" title="theta_dir = ' + thetaDir + '"></span>' : '') +
         '</div><span class="prob-value">' + fmtPct(value) + '</span></div>';
     }
@@ -1427,6 +1429,49 @@
     if (state.activeTab === 'evaluation') renderEvaluation();
   }
 
+  function calibrationSvg(summary) {
+    const rel = (summary && summary.reliability_calibrated) || [];
+    const raw = (summary && summary.reliability_raw) || [];
+    if (!rel.length) return '';
+    const w = 300;
+    const h = 180;
+    const padL = 34;
+    const padB = 26;
+    const padT = 10;
+    const padR = 10;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    const px = (v) => padL + Math.max(0, Math.min(1, v)) * plotW;
+    const py = (v) => padT + (1 - Math.max(0, Math.min(1, v))) * plotH;
+    const maxCount = Math.max(1, ...rel.map((b) => Number(b.count) || 0));
+    let bars = '';
+    rel.forEach((b) => {
+      const lo = Number(b.lower) || 0;
+      const hi = Number(b.upper) || 0;
+      const count = Number(b.count) || 0;
+      if (!count) return;
+      const bh = (count / maxCount) * 26;
+      bars += '<rect x="' + px(lo).toFixed(1) + '" y="' + (h - padB - bh).toFixed(1) + '" width="' +
+        Math.max(1, px(hi) - px(lo) - 1).toFixed(1) + '" height="' + bh.toFixed(1) + '" fill="var(--text-muted)" opacity="0.35"></rect>';
+    });
+    const line = (bins) => bins.filter((b) => b.count).map((b) =>
+      px(Number(b.mean_confidence) || 0).toFixed(1) + ',' + py(Number(b.accuracy) || 0).toFixed(1)
+    ).join(' ');
+    const rawPts = line(raw);
+    const calPts = line(rel);
+    let svg = '<svg viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="Calibration reliability diagram" style="width:100%;max-width:340px;height:auto;display:block">';
+    svg += '<line x1="' + px(0) + '" y1="' + py(0) + '" x2="' + px(1) + '" y2="' + py(1) + '" stroke="var(--border)" stroke-dasharray="4 3"></line>';
+    svg += '<line x1="' + padL + '" y1="' + (h - padB) + '" x2="' + (w - padR) + '" y2="' + (h - padB) + '" stroke="var(--border)"></line>';
+    svg += '<line x1="' + padL + '" y1="' + padT + '" x2="' + padL + '" y2="' + (h - padB) + '" stroke="var(--border)"></line>';
+    svg += bars;
+    if (rawPts) svg += '<polyline points="' + rawPts + '" fill="none" stroke="var(--warn, #f59e0b)" stroke-width="1.5" opacity="0.8"></polyline>';
+    svg += '<polyline points="' + calPts + '" fill="none" stroke="var(--accent)" stroke-width="2"></polyline>';
+    svg += '<text x="' + (padL + plotW / 2) + '" y="' + (h - 6) + '" text-anchor="middle" font-size="9" fill="var(--text-muted)">predicted probability</text>';
+    svg += '<text x="10" y="' + (padT + plotH / 2) + '" text-anchor="middle" font-size="9" fill="var(--text-muted)" transform="rotate(-90 10 ' + (padT + plotH / 2) + ')">observed frequency</text>';
+    svg += '</svg>';
+    return svg + '<div class="chart-legend"><span class="legend-accent">calibrated</span><span class="legend-warn">raw</span></div>';
+  }
+
   function renderEvaluation() {
     const tplEl = $('eval-templates');
     const meta = $('eval-templates-meta');
@@ -1504,7 +1549,7 @@
         runHtml = banner('error', 'Evaluation failed: ' + escapeHtml(run.error || 'unknown error'), 'eval-retry');
       }
       if (wfMeta) {
-        wfMeta.textContent = wf && wf.generated_utc ? ('as of ' + wf.generated_utc) : 'Phase 3';
+        wfMeta.textContent = wf && wf.generated_utc ? ('as of ' + wf.generated_utc) : 'Phase 4';
       }
       if (!wf || !wf.available) {
         wfEl.innerHTML = runHtml + plannedNote(
@@ -1578,11 +1623,55 @@
             });
             html += '</tbody></table>';
           }
+          const ml = active.ml || {};
+          if (ml.enabled || ml.trained) {
+            const cs = ml.calibration_summary || {};
+            const vs = ml.vs_baseline || {};
+            const numTxt = (v, digits) => (v === null || v === undefined ? '-' : fmtNum(v, digits));
+            html += '<p class="block-title">Meta-label ML &amp; calibration</p>';
+            html += kvRows([
+              ['ML trained', ml.trained ? 'yes' : ('no: ' + (ml.reason || 'disabled'))],
+              ['Model / implementation', (ml.model_id || '-') + ' / ' + (ml.implementation || '-') + ' / v' + (ml.model_version || '-')],
+              ['Configured calibration', (ml.calibration || ml.configured_calibration || '-')],
+              ['Calibration samples', cs.n !== undefined ? String(cs.n) : '-'],
+              ['ECE raw -> calibrated', numTxt(cs.ece_raw, 4) + ' -> ' + numTxt(cs.ece_calibrated, 4)],
+              ['Brier raw -> calibrated', numTxt(cs.brier_raw, 4) + ' -> ' + numTxt(cs.brier_calibrated, 4)],
+              ['Features used / dropped', String((ml.features_used || []).length) + ' / ' + ((ml.features_dropped || []).join(', ') || 'none')],
+              ['Beats baseline', (vs.beats_baseline ? 'yes' : (vs.beats_baseline === false ? 'no' : '-')) +
+                ' (dBrier ' + numTxt(vs.delta_brier, 4) + ', dPF ' + numTxt(vs.delta_pf, 3) + ')'],
+            ]);
+            if (cs.reliability_calibrated && cs.reliability_calibrated.length) {
+              html += '<p class="block-title">Calibration chart (reliability diagram + sample histogram)</p>' + calibrationSvg(cs);
+            }
+            const abl = active.ablation || ml.ablation || [];
+            if (abl.length) {
+              html += '<p class="block-title">Feature-group ablation (out-of-sample)</p>' +
+                '<table class="data-table"><thead><tr><th>GROUP</th><th>FEATURES</th><th>DELTA BSS</th><th>DELTA PF</th><th>KEPT</th></tr></thead><tbody>';
+              abl.forEach((a) => {
+                html += '<tr><td>' + escapeHtml(a.group || '-') + '</td><td>' + escapeHtml(String(a.n_features || 0)) + '</td>' +
+                  '<td>' + numTxt(a.delta_bss, 4) + '</td><td>' + numTxt(a.delta_pf, 3) + '</td>' +
+                  '<td>' + (a.kept ? badge('KEPT', 'ok') : badge('DROPPED', 'warn')) + '</td></tr>';
+              });
+              html += '</tbody></table>';
+            }
+            const topReasons = ml.top_reasons || [];
+            if (topReasons.length) {
+              html += '<p class="block-title">Top model drivers</p><ul class="list-plain">' +
+                topReasons.map((r) => '<li>' + escapeHtml(r) + '</li>').join('') + '</ul>';
+            }
+            const notes = ml.notes || [];
+            if (notes.length) {
+              html += '<ul class="list-plain">' + notes.map((n) => '<li>' + escapeHtml(n) + '</li>').join('') + '</ul>';
+            }
+          }
           const warnings = gate.warnings || [];
           if (warnings.length) {
             html += '<p class="block-title">Warnings</p><ul class="list-plain">' +
               warnings.map((w) => '<li>' + escapeHtml(w) + '</li>').join('') + '</ul>';
           }
+          html += '<details class="json-details"><summary>Evaluation report JSON</summary>' +
+            '<div class="detail-actions"><button class="btn btn-sm" type="button" data-action="eval-copy">Copy JSON</button></div>' +
+            '<pre class="json-view">' + escapeHtml(JSON.stringify(active, null, 2)) + '</pre></details>';
         } else {
           html += plannedNote('Active template has no report', 'The active template id is not present in the evaluation results.');
         }
@@ -2067,6 +2156,13 @@
         readFilters();
         state.signals.offset = 0;
         await loadSignals();
+        break;
+      }
+      case 'eval-copy': {
+        const activeReport = state.walkForward && state.walkForward.active;
+        if (!activeReport) break;
+        const okEval = await copyText(JSON.stringify(activeReport, null, 2));
+        showToast(okEval ? 'Evaluation report JSON copied to clipboard.' : 'Copy failed; select the text manually.', okEval ? 'ok' : 'error');
         break;
       }
       case 'detail-copy': {

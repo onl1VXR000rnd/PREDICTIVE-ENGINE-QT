@@ -1,18 +1,21 @@
-"""Causal feature builder v1 (Phase 3 L2, price-derived core).
+"""Causal feature builder v1.1 (Phase 4 L3: price core, MTF and EA candidates).
 
 Every feature at index t is computed from bars with index <= t only; nothing
-reads future bars. L1 snapshot features (GARCH sigma, HMM probabilities) are
-attached for the latest bar when a market-state document is supplied.
-EA-reported indicators and account data are deliberately excluded (blueprint 8.3).
+reads future bars. HTF (H1/H4) features use only higher-timeframe buckets that
+have already closed at the base bar close. L1 snapshot features (GARCH sigma,
+HMM probabilities) are attached for the latest bar when a market-state document
+is supplied. EA-reported indicator candidates are attached by name and must
+pass the out-of-sample ablation before they are kept (blueprint 8.3).
 """
 
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from datetime import timedelta, timezone
 from typing import Any, Sequence
 
-FEATURES_VERSION = "1.0.0"
+FEATURES_VERSION = "1.1.0"
 
 FEATURE_NAMES: tuple[str, ...] = (
     "log_return_1",
@@ -47,7 +50,79 @@ FEATURE_NAMES: tuple[str, ...] = (
     "hmm_prob_calm",
     "hmm_prob_active",
     "hmm_prob_stress",
+    "mtf_h1_trend_atr",
+    "mtf_h1_rsi_14",
+    "mtf_h1_atr_ratio",
+    "mtf_h4_trend_atr",
+    "mtf_h4_rsi_14",
+    "mtf_h4_atr_ratio",
+    "ea_rsi_14",
+    "ea_atr_14",
+    "ea_adx_14",
+    "ea_macd_hist",
+    "ea_bb_percent_b",
+    "ea_stoch_main",
 )
+
+EA_INDICATOR_SLOTS: tuple[str, ...] = (
+    "rsi_14",
+    "atr_14",
+    "adx_14",
+    "macd_hist",
+    "bb_percent_b",
+    "stoch_main",
+)
+
+FEATURE_GROUPS: dict[str, tuple[str, ...]] = {
+    "returns_vol": (
+        "log_return_1",
+        "log_return_2",
+        "log_return_4",
+        "log_return_8",
+        "log_return_16",
+        "log_return_96",
+        "realized_vol_20",
+        "realized_vol_50",
+        "realized_vol_200",
+        "atr_ratio",
+    ),
+    "trend": (
+        "ema_fast_dist_atr",
+        "ema_slow_dist_atr",
+        "ema_trend_dist_atr",
+        "macd_hist",
+        "kalman_slope_pips_per_bar",
+        "kalman_z_score",
+    ),
+    "momentum": ("rsi_14", "bb_percent_b", "bb_bandwidth", "adx_14"),
+    "session": (
+        "session_sin",
+        "session_cos",
+        "minutes_to_london_open",
+        "minutes_to_london_close",
+        "minutes_to_ny_open",
+        "minutes_to_ny_close",
+        "relative_spread",
+    ),
+    "l1_state": ("ewma_sigma_pips", "garch_sigma_pips", "hmm_prob_calm", "hmm_prob_active", "hmm_prob_stress"),
+    "mtf": (
+        "mtf_h1_trend_atr",
+        "mtf_h1_rsi_14",
+        "mtf_h1_atr_ratio",
+        "mtf_h4_trend_atr",
+        "mtf_h4_rsi_14",
+        "mtf_h4_atr_ratio",
+    ),
+    "ea": tuple(f"ea_{slot}" for slot in EA_INDICATOR_SLOTS),
+}
+
+
+def feature_group_of(name: str) -> str:
+    for group, names in FEATURE_GROUPS.items():
+        if name in names:
+            return group
+    return "other"
+
 
 _EPS = 1e-12
 
@@ -212,6 +287,75 @@ def _realized_vol(log_returns: Sequence[float], index: int, window: int) -> floa
     return math.sqrt(max(variance, 0.0))
 
 
+def _htf_features(
+    bars: Sequence[Any], timeframe_minutes: int, target_minutes: int
+) -> dict[str, Any]:
+    """Higher-timeframe trend/RSI/ATR features for buckets closed at each base bar close.
+
+    Buckets are built from base bars; a base bar at index i only receives the
+    values of the last bucket whose close time is <= its own close time, so no
+    future base bar can influence it.
+    """
+    from core.labeling import atr_series
+
+    n = len(bars)
+    out: dict[str, Any] = {}
+    prefix = f"mtf_h{target_minutes // 60}"
+    keys = ["trend_atr", "rsi_14", "atr_ratio"]
+    empty = {f"{prefix}_{key}": [None] * n for key in keys}
+    if timeframe_minutes >= target_minutes or n == 0:
+        return empty
+
+    bucket_keys: list[int] = []
+    bucket_high: list[float] = []
+    bucket_low: list[float] = []
+    bucket_close: list[float] = []
+    current: int | None = None
+    for b in bars:
+        ot = b.open_time_utc.astimezone(timezone.utc)
+        epoch_min = int(ot.timestamp()) // 60
+        key = epoch_min // target_minutes
+        if key != current:
+            bucket_keys.append(key)
+            bucket_high.append(float(b.high))
+            bucket_low.append(float(b.low))
+            bucket_close.append(float(b.close))
+            current = key
+        else:
+            bucket_high[-1] = max(bucket_high[-1], float(b.high))
+            bucket_low[-1] = min(bucket_low[-1], float(b.low))
+            bucket_close[-1] = float(b.close)
+
+    m = len(bucket_keys)
+    ema20 = ema_values(bucket_close, 20)
+    rsi = _rsi_series(bucket_close, 14)
+    atr14 = atr_series(bucket_high, bucket_low, bucket_close, 14)
+    atr50 = atr_series(bucket_high, bucket_low, bucket_close, 50)
+
+    for key in keys:
+        out[f"{prefix}_{key}"] = [None] * n
+    close_epoch_minutes = []
+    for b in bars:
+        ot = b.open_time_utc.astimezone(timezone.utc)
+        close_epoch_minutes.append(int(ot.timestamp()) // 60 + timeframe_minutes)
+
+    for i in range(n):
+        close_min = close_epoch_minutes[i]
+        # Bucket `k` covers [k*target, (k+1)*target) and closes at (k+1)*target.
+        # It is visible once (k+1)*target <= close_min, i.e. k <= floor(close_min/target) - 1.
+        max_key = close_min // target_minutes - 1
+        pos = bisect_right(bucket_keys, max_key) - 1
+        if pos < 0:
+            continue
+        atr = atr14[pos]
+        if atr is not None and atr > _EPS and ema20[pos] is not None:
+            out[f"{prefix}_trend_atr"][i] = (bucket_close[pos] - float(ema20[pos])) / float(atr)
+        out[f"{prefix}_rsi_14"][i] = rsi[pos]
+        if atr is not None and atr50[pos] is not None and float(atr50[pos]) > _EPS:
+            out[f"{prefix}_atr_ratio"][i] = float(atr) / float(atr50[pos])
+    return out
+
+
 def build_price_features(
     bars: Sequence[Any],
     *,
@@ -255,6 +399,8 @@ def build_price_features(
     adx = _adx_series(highs, lows, closes, 14)
     atr14 = list(atr_14) if atr_14 is not None else atr_series(highs, lows, closes, 14)
     atr50 = list(atr_50) if atr_50 is not None else atr_series(highs, lows, closes, 50)
+    mtf_h1 = _htf_features(bars, timeframe_minutes, 60)
+    mtf_h4 = _htf_features(bars, timeframe_minutes, 240)
 
     features: list[dict[str, Any]] = []
     for i in range(n):
@@ -298,6 +444,8 @@ def build_price_features(
             row["kalman_z_score"] = float(kalman_z[i])
         if ewma_sigma_pips is not None and i < len(ewma_sigma_pips):
             row["ewma_sigma_pips"] = float(ewma_sigma_pips[i])
+        for name in (*mtf_h1, *mtf_h4):
+            row[name] = mtf_h1[name][i] if name in mtf_h1 else mtf_h4[name][i]
         features.append(row)
     return features
 
@@ -316,4 +464,30 @@ def attach_l1_snapshot(features: dict[str, Any], market_doc: dict[str, Any] | No
         value = regime.get(key)
         if value is not None:
             features[f"hmm_prob_{key}"] = float(value)
+    return features
+
+
+def attach_ea_features(
+    features: dict[str, Any], indicators: Sequence[dict[str, Any]] | None
+) -> dict[str, Any]:
+    """Attach EA-reported indicator candidates by slot name (in place, returned).
+
+    Only slots listed in EA_INDICATOR_SLOTS are read. Values are observation
+    inputs for ablation; the model keeps them only if they add OOS value.
+    """
+    if not indicators:
+        return features
+    for item in indicators:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip().lower()
+        if name not in EA_INDICATOR_SLOTS:
+            continue
+        value = item.get("v")
+        if value is None:
+            continue
+        try:
+            features[f"ea_{name}"] = float(value)
+        except (TypeError, ValueError):
+            continue
     return features

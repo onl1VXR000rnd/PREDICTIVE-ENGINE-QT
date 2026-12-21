@@ -33,6 +33,7 @@ from core.broker_profile import BrokerProfileError, BrokerProfileStore
 from core.config import REPO_ROOT, ConfigError, ConfigStore, SettingsValidationError
 from core.contracts import ContractError, format_utc, validate_document
 from core.data_feed import DataFeed, FixtureFeed
+from core.models import REGISTRY_SCHEMA_VERSION, ModelRegistry
 from core.signal_engine import EaSession, EventBus, SignalEngine, utc_now
 from core.storage import Storage
 
@@ -439,6 +440,16 @@ def create_app(
             "evaluation": doc,
             "walk_forward": walk_forward,
             "run": run,
+        }
+
+    @app.get("/api/v1/models", tags=["evaluation"])
+    def list_models() -> dict[str, Any]:
+        registry = ModelRegistry(storage.root)
+        entries = registry.entries()
+        return {
+            "schema_version": REGISTRY_SCHEMA_VERSION,
+            "available": bool(entries),
+            "models": entries,
         }
 
     @app.post("/api/v1/evaluation/run", tags=["evaluation"])

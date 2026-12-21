@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PREDICTIVE ENGINE - launcher (Phase 3: L2 Fast Cutter).
+"""PREDICTIVE ENGINE - launcher (Phase 4: L2+L3 Predictor & Confidence).
 
 Satu perintah:
     python StartPredictiveEngine.py
@@ -27,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="PREDICTIVE ENGINE launcher (Phase 3 - L2 Fast Cutter, fixed port 8089)"
+        description="PREDICTIVE ENGINE launcher (Phase 4 - L2+L3 Predictor & Confidence, fixed port 8089)"
     )
     parser.add_argument(
         "--config-dir",

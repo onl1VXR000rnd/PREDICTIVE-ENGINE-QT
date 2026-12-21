@@ -155,5 +155,7 @@ def test_phase3_backtest_settings_and_trend_follow_template(store):
     assert tpl.labeling.k_tp == pytest.approx(1.5)
     assert tpl.labeling.k_sl == pytest.approx(1.0)
     assert tpl.labeling.cost_model == "spread_plus_commission"
-    assert tpl.ml.enabled is False
+    assert tpl.ml.enabled is True
+    assert tpl.ml.model == "lightgbm"
+    assert tpl.ml.calibration == "isotonic"
     assert tpl.status == "candidate"
