@@ -994,18 +994,52 @@ class SignalEngine:
         report = (latest.get("templates") or {}).get(template.id) if isinstance(latest, dict) else None
         verdict = report.get("verdict") if isinstance(report, dict) else None
         overlay["verdict"] = str(verdict) if verdict else "NOT_EVALUATED"
+        blockers: list[str] = []
+        if isinstance(report, dict):
+            gate = report.get("release_gate") if isinstance(report.get("release_gate"), dict) else {}
+            failed = gate.get("failed_criteria")
+            if not isinstance(failed, list):
+                failed = [c for c in (gate.get("criteria") or []) if isinstance(c, dict) and not c.get("passed")]
+            overlay["failed_criteria"] = [
+                {
+                    "id": c.get("id"),
+                    "label": c.get("label") or c.get("id"),
+                    "actual": c.get("actual"),
+                    "comparator": c.get("comparator"),
+                    "threshold": c.get("threshold"),
+                    "scope": c.get("scope"),
+                    "note": c.get("note"),
+                }
+                for c in failed
+                if isinstance(c, dict)
+            ]
+            overlay["insufficient_reasons"] = list(gate.get("insufficient_reasons") or [])
+        else:
+            overlay["failed_criteria"] = []
+            overlay["insufficient_reasons"] = []
         if self.model_under_review(template.id):
             overlay["verdict"] = "UNDER_REVIEW"
+            overlay["blockers"] = ["model is under review"]
             return overlay
-        if (
-            not isinstance(report, dict)
-            or verdict != "VALIDATED"
-            or report.get("template_version") != template.version
-            or report.get("symbol") != symbol
-            or report.get("timeframe") != timeframe
-            or template.baseline.type not in VALIDATED_BASELINES
-            or pip_size <= 0
-        ):
+        if not isinstance(report, dict):
+            blockers.append("no walk-forward report for this template")
+        else:
+            if verdict != "VALIDATED":
+                blockers.append(f"release-gate verdict is {overlay['verdict']}")
+            if report.get("template_version") != template.version:
+                blockers.append(
+                    f"report template version {report.get('template_version')} != active {template.version}"
+                )
+            if report.get("symbol") != symbol:
+                blockers.append(f"report symbol {report.get('symbol')} != active {symbol}")
+            if report.get("timeframe") != timeframe:
+                blockers.append(f"report timeframe {report.get('timeframe')} != active {timeframe}")
+        if template.baseline.type not in VALIDATED_BASELINES:
+            blockers.append(f"baseline type {template.baseline.type} is not directional-validated")
+        if pip_size <= 0:
+            blockers.append("pip size is not positive")
+        overlay["blockers"] = blockers
+        if blockers:
             return overlay
         history = self.bar_store.get_bars(symbol, timeframe, limit=1200)
         bars = [b for b in history if b.open_time_utc + timedelta(seconds=tf_seconds) <= bar_close]
@@ -1539,6 +1573,17 @@ class SignalEngine:
                         f"Probability is an uninformative base rate (up={probability['up']:.2f}, "
                         f"down={probability['down']:.2f}); direction is UNCERTAIN.",
                     ]
+                    for failed in overlay.get("failed_criteria") or []:
+                        reasons.append(
+                            f"Failed criterion {failed.get('label') or failed.get('id')}: "
+                            f"actual {failed.get('actual')} rule {failed.get('comparator')} {failed.get('threshold')}"
+                            + (f" ({failed.get('note')})" if failed.get("note") else "")
+                            + "."
+                        )
+                    for detail in overlay.get("insufficient_reasons") or []:
+                        reasons.append(f"Insufficient data: {detail}")
+                    for blocker in overlay.get("blockers") or []:
+                        reasons.append(f"Directional gate blocked: {blocker}.")
                 reasons.append(
                     f"Spread {spread_pips:.2f} pips is within the {risk.spread_max_pips:.2f} pips limit; "
                     f"{bars_available} bars available (required {bars_required})."

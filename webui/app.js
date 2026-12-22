@@ -2121,6 +2121,12 @@
         let html = runHtml;
         const active = wf.active;
         const cmp = wf.comparison || [];
+        if (wf.stale) {
+          const staleReasons = wf.stale_reasons || [];
+          html += '<div class="banner warn" role="status"><svg class="icon" aria-hidden="true"><use href="vendor/icons/sprite.svg#i-info"></use></svg>' +
+            '<span class="banner-text"><strong>Evaluation stale:</strong> active settings changed after this walk-forward report was generated. ' +
+            escapeHtml(staleReasons.length ? staleReasons.join(' ') : 'Run evaluation again to refresh the verdict.') + '</span></div>';
+        }
         if (active) {
           const overall = active.overall || {};
           const gate = active.release_gate || {};
@@ -2129,6 +2135,27 @@
           html += '<div class="panel-head" style="border:0;padding-left:0;padding-right:0"><span>Active template: ' +
             escapeHtml(active.template_id) + ' v' + escapeHtml(active.template_version) + ' (' + escapeHtml(active.baseline_type) + ')</span>' +
             badge(verdict, verdictCls) + '</div>';
+          const cur = wf.current_settings || {};
+          const ev = wf.evaluated_settings || {};
+          html += kvRows([
+            ['Evaluated for', (ev.symbol || active.symbol || '-') + ' / ' + (ev.timeframe || active.timeframe || '-')],
+            ['Current active setting', (cur.symbol || '-') + ' / ' + (cur.timeframe || '-') + ' / ' + (cur.template_id || '-')],
+          ]);
+          if (verdict !== 'VALIDATED') {
+            const insuff = gate.insufficient_reasons || [];
+            const failed = gate.failed_criteria || (gate.criteria || []).filter((c) => !c.passed);
+            if (insuff.length || failed.length) {
+              const failedTxt = failed.map((c) => {
+                const actualTxt = c.actual === null || c.actual === undefined ? '-' : fmtNum(c.actual, 4);
+                const ruleTxt = (c.comparator || '') + ' ' + (c.threshold === null || c.threshold === undefined ? '-' : c.threshold);
+                return (c.label || c.id) + ' (actual ' + actualTxt + ', rule ' + ruleTxt + ')';
+              }).join('; ');
+              html += '<div class="banner ' + (verdict === 'REJECTED' ? 'error' : 'warn') + '" role="status"><svg class="icon" aria-hidden="true"><use href="vendor/icons/sprite.svg#i-alert"></use></svg>' +
+                '<span class="banner-text"><strong>' + escapeHtml(verdict) + ':</strong> release gate not passed.' +
+                (insuff.length ? ' Insufficient data: ' + escapeHtml(insuff.join(' ')) : '') +
+                (failedTxt ? ' Failed criteria: ' + escapeHtml(failedTxt) + '.' : '') + '</span></div>';
+            }
+          }
           const hold = active.holdout || {};
           const holdTxt = hold.evaluated
             ? ('evaluated, PF ' + fmtNum((hold.metrics || {}).profit_factor || 0, 3) + (hold.from_cache ? ' (frozen cache)' : ''))
@@ -2156,7 +2183,11 @@
           }
           html += '<p class="block-title">Release gate criteria</p>' +
             '<table class="data-table"><thead><tr><th>CRITERION</th><th>SCOPE</th><th>ACTUAL</th><th>RULE</th><th>PASS</th></tr></thead><tbody>';
-          (gate.criteria || []).forEach((c) => {
+          const gateCriteria = gate.criteria || [];
+          if (!gateCriteria.length) {
+            html += '<tr><td colspan="5">No criteria were recorded for this verdict.</td></tr>';
+          }
+          gateCriteria.forEach((c) => {
             const actualTxt = c.actual === null || c.actual === undefined ? '-' : fmtNum(c.actual, 4);
             const ruleTxt = (c.comparator || '') + ' ' + (c.threshold === null || c.threshold === undefined ? '-' : c.threshold);
             html += '<tr><td>' + escapeHtml(c.label || c.id) + (c.note ? ' (' + escapeHtml(c.note) + ')' : '') + '</td>' +
@@ -2289,13 +2320,14 @@
       const isActive = t.id === state.templatesActive;
       const rel = t.release_status || 'not_evaluated';
       const relCls = rel === 'validated' ? 'ok' : (rel === 'rejected' ? 'error' : 'warn');
+      const staleNote = t.stale && (t.stale_reasons || []).length ? ' title="' + escapeHtml((t.stale_reasons || []).join(' ')) + '"' : '';
       html += '<tr>' +
         '<td>' + escapeHtml(t.id) + (isActive ? ' ' + badge('ACTIVE', 'accent') : '') + '</td>' +
         '<td>' + escapeHtml(t.name) + '</td>' +
         '<td>' + escapeHtml(t.version) + '</td>' +
         '<td>' + escapeHtml(t.baseline_type) + '</td>' +
         '<td>' + escapeHtml(t.status) + '</td>' +
-        '<td>' + badge(String(rel).toUpperCase(), relCls) + '</td>' +
+        '<td' + staleNote + '>' + badge(String(rel).toUpperCase(), relCls) + '</td>' +
         '<td>' + (t.valid ? badge('YES', 'ok') : badge('NO', 'error')) + '</td>' +
         '<td>' + escapeHtml(t.error || '-') + '</td>' +
         '</tr>';

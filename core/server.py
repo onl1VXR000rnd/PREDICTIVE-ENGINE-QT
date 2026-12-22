@@ -844,6 +844,8 @@ def create_app(
         doc = engine.latest_evaluation()
         wf = engine.latest_walk_forward()
         run = engine.evaluation.run_status()
+        active_report = wf.get("active") if isinstance(wf.get("active"), dict) else {}
+        release_gate = active_report.get("release_gate") if isinstance(active_report.get("release_gate"), dict) else {}
         walk_forward = {
             "available": bool(wf.get("available")),
             "generated_utc": wf.get("generated_utc"),
@@ -852,6 +854,12 @@ def create_app(
             "active": wf.get("active"),
             "comparison": wf.get("comparison") or [],
             "artifacts": wf.get("artifacts") or {},
+            "stale": bool(wf.get("stale")),
+            "stale_reasons": wf.get("stale_reasons") or [],
+            "current_settings": wf.get("current_settings"),
+            "evaluated_settings": wf.get("evaluated_settings"),
+            "failed_criteria": release_gate.get("failed_criteria") or [],
+            "insufficient_reasons": release_gate.get("insufficient_reasons") or [],
         }
         return {
             "available": doc is not None,
@@ -997,12 +1005,42 @@ def create_app(
     def get_templates() -> dict[str, Any]:
         summary, active = store.templates_summary()
         wf = engine.evaluation.latest()
+        current = store.settings
+        reports_doc = wf.get("templates") if isinstance(wf.get("templates"), dict) else {}
         comparison = {row.get("template_id"): row for row in (wf.get("comparison") or []) if isinstance(row, dict)}
         for entry in summary:
             row = comparison.get(entry.get("id"))
-            entry["release_status"] = (row.get("verdict") or "NOT_EVALUATED").lower() if row else "not_evaluated"
+            report = reports_doc.get(entry.get("id"))
+            entry_stale = False
+            entry_reasons: list[str] = []
+            if isinstance(report, dict):
+                if report.get("symbol") != current.symbol.symbol:
+                    entry_stale = True
+                    entry_reasons.append(
+                        f"Dievaluasi untuk symbol {report.get('symbol')}, setting aktif {current.symbol.symbol}."
+                    )
+                if report.get("timeframe") != current.symbol.timeframe:
+                    entry_stale = True
+                    entry_reasons.append(
+                        f"Dievaluasi untuk timeframe {report.get('timeframe')}, setting aktif {current.symbol.timeframe}."
+                    )
+            if row and entry.get("id") == wf.get("active_template_id") and wf.get("stale"):
+                entry_stale = True
+                entry_reasons = list(dict.fromkeys(entry_reasons + list(wf.get("stale_reasons") or [])))
+            entry["stale"] = entry_stale
+            entry["stale_reasons"] = entry_reasons
+            if entry_stale and row:
+                entry["release_status"] = "stale"
+            else:
+                entry["release_status"] = (row.get("verdict") or "NOT_EVALUATED").lower() if row else "not_evaluated"
             entry["evaluation"] = row
-        return {"active": active, "templates": summary}
+        return {
+            "active": active,
+            "templates": summary,
+            "evaluation_stale": bool(wf.get("stale")),
+            "evaluation_stale_reasons": wf.get("stale_reasons") or [],
+            "current_settings": wf.get("current_settings"),
+        }
 
     # --------------------------------------------------------------------- logs
     @app.get("/api/v1/logs", tags=["logs"])

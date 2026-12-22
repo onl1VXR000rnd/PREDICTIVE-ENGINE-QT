@@ -606,6 +606,107 @@ def _compare(actual: float | None, comparator: str, threshold: float) -> bool:
     return False
 
 
+def _short_hash(payload: Any) -> str:
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
+def _market_state_payload(market_cfg: Any) -> dict[str, Any]:
+    if hasattr(market_cfg, "model_dump"):
+        return dict(market_cfg.model_dump())
+    return dict(market_cfg or {})
+
+
+def evaluation_fingerprint(
+    template: StrategyTemplate,
+    backtest_cfg: BacktestSettings,
+    market_cfg: Any,
+    *,
+    symbol: str,
+    timeframe: str,
+) -> str:
+    return _short_hash(
+        {
+            "template": template.model_dump(),
+            "backtest": backtest_cfg.model_dump(),
+            "market_state": _market_state_payload(market_cfg),
+            "symbol": symbol,
+            "timeframe": timeframe,
+        }
+    )
+
+
+def evaluation_settings_context(
+    template: StrategyTemplate,
+    backtest_cfg: BacktestSettings,
+    market_cfg: Any,
+    *,
+    symbol: str,
+    timeframe: str,
+) -> dict[str, Any]:
+    return {
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "template_id": template.id,
+        "template_version": template.version,
+        "template_hash": _short_hash(template.model_dump()),
+        "backtest_hash": _short_hash(backtest_cfg.model_dump()),
+        "market_state_hash": _short_hash(_market_state_payload(market_cfg)),
+        "fingerprint": evaluation_fingerprint(
+            template, backtest_cfg, market_cfg, symbol=symbol, timeframe=timeframe
+        ),
+    }
+
+
+def evaluation_staleness(
+    report: Any,
+    template: StrategyTemplate | None,
+    backtest_cfg: BacktestSettings,
+    market_cfg: Any,
+    *,
+    symbol: str,
+    timeframe: str,
+) -> list[str]:
+    """Daftar alasan report walk-forward tidak lagi cocok dengan setting aktif."""
+
+    if not isinstance(report, dict):
+        return []
+    reasons: list[str] = []
+    if report.get("symbol") != symbol:
+        reasons.append(
+            f"Symbol berubah sejak evaluasi: {report.get('symbol')} -> {symbol}. Jalankan ulang walk-forward."
+        )
+    if report.get("timeframe") != timeframe:
+        reasons.append(
+            f"Timeframe berubah sejak evaluasi: {report.get('timeframe')} -> {timeframe}. Jalankan ulang walk-forward."
+        )
+    if template is None:
+        reasons.append("Template aktif tidak ditemukan atau tidak valid di config/templates.")
+        return reasons
+    if report.get("template_version") != template.version:
+        reasons.append(
+            f"Versi template berubah sejak evaluasi: {report.get('template_version')} -> {template.version}."
+        )
+    ctx = report.get("evaluation_settings")
+    if isinstance(ctx, dict) and ctx.get("fingerprint"):
+        current = evaluation_settings_context(
+            template, backtest_cfg, market_cfg, symbol=symbol, timeframe=timeframe
+        )
+        if ctx.get("template_hash") != current["template_hash"]:
+            reasons.append(f"Definisi template '{template.id}' berubah sejak evaluasi terakhir.")
+        if ctx.get("backtest_hash") != current["backtest_hash"]:
+            reasons.append("Parameter backtest berubah sejak evaluasi terakhir.")
+        if ctx.get("market_state_hash") != current["market_state_hash"]:
+            reasons.append("Parameter market state berubah sejak evaluasi terakhir.")
+        if reasons and not any("Jalankan ulang" in reason for reason in reasons):
+            reasons.append("Jalankan ulang walk-forward agar verdict berlaku untuk setting aktif.")
+    else:
+        reasons.append(
+            "Report evaluasi belum memuat sidik jari setting; jalankan ulang walk-forward."
+        )
+    return reasons
+
+
 def _criterion(
     cid: str,
     label: str,
@@ -740,12 +841,36 @@ def run_walk_forward(
         "overall": {},
         "holdout": {"evaluated": False, "reason": "not enough data", "metrics": None},
         "probabilities_for_live": {},
-        "release_gate": {"verdict": "INSUFFICIENT_DATA", "criteria": [], "warnings": warnings},
+        "release_gate": {
+            "verdict": "INSUFFICIENT_DATA",
+            "criteria": [],
+            "failed_criteria": [],
+            "insufficient_reasons": [],
+            "warnings": warnings,
+        },
         "verdict": "INSUFFICIENT_DATA",
         "equity_curve": [],
+        "evaluation_settings": evaluation_settings_context(
+            template, backtest_cfg, market_cfg, symbol=symbol, timeframe=timeframe
+        ),
     }
-    if n < max(100, int(backtest_cfg.min_train_bars) + 20):
+    min_bars_required = max(100, int(backtest_cfg.min_train_bars) + 20)
+    if n < min_bars_required:
         report["holdout"]["reason"] = "not enough bars"
+        min_bars_criterion = _criterion(
+            "min_bars",
+            "Minimum bars for walk-forward",
+            int(n),
+            ">=",
+            int(min_bars_required),
+            "dataset",
+            note=f"not enough bars: {n} < {min_bars_required}",
+        )
+        report["release_gate"]["criteria"] = [min_bars_criterion]
+        report["release_gate"]["failed_criteria"] = [min_bars_criterion]
+        report["release_gate"]["insufficient_reasons"] = [
+            f"Dataset has {n} bars; walk-forward needs at least {min_bars_required}."
+        ]
         return report
 
     closes = [float(b.close) for b in ordered]
@@ -1117,6 +1242,8 @@ def run_walk_forward(
             "development",
         ),
         _criterion("avg_trade", "Average net trade pips (development)", overall["avg_trade_pips"], ">", backtest_cfg.avg_trade_min_pips, "development"),
+        _criterion("fold_count", "Walk-forward folds available", len(report["folds"]), ">=", 1, "protocol"),
+        _criterion("oos_samples", "OOS test samples (development)", int(overall["n_samples"]), ">=", int(backtest_cfg.min_test_samples), "development"),
     ]
     if ml_doc["trained"]:
         beats = bool((ml_doc.get("vs_baseline") or {}).get("beats_baseline"))
@@ -1224,6 +1351,17 @@ def run_walk_forward(
         criteria.append(_criterion("holdout_profit_factor", "Profit factor (holdout)", None, ">=", backtest_cfg.holdout_pf_min, "holdout", note=reason))
         criteria.append(_criterion("holdout_sharpe", "Daily Sharpe (holdout)", None, ">", backtest_cfg.holdout_sharpe_min, "holdout", note=reason))
 
+    insufficient_reasons: list[str] = []
+    if len(report["folds"]) == 0:
+        insufficient_reasons.append("No walk-forward folds could be built from the dataset.")
+    if int(overall["n_samples"]) < int(backtest_cfg.min_test_samples):
+        insufficient_reasons.append(
+            f"OOS test samples {int(overall['n_samples'])} < minimum {int(backtest_cfg.min_test_samples)}."
+        )
+    if trades_dev < int(backtest_cfg.min_trades_dev):
+        insufficient_reasons.append(
+            f"Development trades {trades_dev} < minimum {int(backtest_cfg.min_trades_dev)}."
+        )
     if insufficient:
         verdict = "INSUFFICIENT_DATA"
     elif dev_all_pass and holdout_doc.get("evaluated") and all(c["passed"] for c in criteria):
@@ -1233,6 +1371,8 @@ def run_walk_forward(
     report["release_gate"] = {
         "verdict": verdict,
         "criteria": criteria,
+        "failed_criteria": [c for c in criteria if not c.get("passed")],
+        "insufficient_reasons": insufficient_reasons if insufficient else [],
         "warnings": warnings,
         "commission_known": bool(cost.commission_known),
         "evaluated_utc": format_utc(now),
@@ -1461,16 +1601,26 @@ class EvaluationService:
 
     def latest(self) -> dict[str, Any]:
         path = self.root / "latest.json"
+        settings = self.store.settings
+        current_active = settings.strategy.template
         base: dict[str, Any] = {
             "schema_version": EVALUATION_SCHEMA_VERSION,
             "available": False,
             "generated_utc": None,
-            "active_template_id": self.store.settings.strategy.template,
+            "active_template_id": current_active,
             "active": None,
             "templates": {},
             "comparison": [],
             "verdict": None,
             "artifacts": {},
+            "stale": False,
+            "stale_reasons": [],
+            "current_settings": {
+                "symbol": settings.symbol.symbol,
+                "timeframe": settings.symbol.timeframe,
+                "template_id": current_active,
+            },
+            "evaluated_settings": {"symbol": None, "timeframe": None},
         }
         if not path.is_file():
             return base
@@ -1481,6 +1631,40 @@ class EvaluationService:
         if not isinstance(doc, dict):
             return base
         base.update(doc)
+        templates_doc = base.get("templates") if isinstance(base.get("templates"), dict) else {}
+        active_report = templates_doc.get(current_active)
+        template = self.store.registry.templates.get(current_active)
+        if template is None and not self.store.registry.templates:
+            self.store.registry.load()
+            template = self.store.registry.templates.get(current_active)
+        reasons = evaluation_staleness(
+            active_report,
+            template,
+            settings.backtest,
+            settings.market_state,
+            symbol=settings.symbol.symbol,
+            timeframe=settings.symbol.timeframe,
+        )
+        if active_report is None and templates_doc:
+            reasons = [
+                f"Belum ada report walk-forward untuk template aktif '{current_active}'. "
+                "Jalankan walk-forward pada tab Evaluation."
+            ]
+        base["active_template_id"] = current_active
+        base["active"] = active_report if isinstance(active_report, dict) else None
+        base["verdict"] = active_report.get("verdict") if isinstance(active_report, dict) else None
+        base["stale"] = bool(reasons)
+        base["stale_reasons"] = reasons
+        base["current_settings"] = {
+            "symbol": settings.symbol.symbol,
+            "timeframe": settings.symbol.timeframe,
+            "template_id": current_active,
+            "template_version": getattr(template, "version", None),
+        }
+        base["evaluated_settings"] = {
+            "symbol": doc.get("symbol"),
+            "timeframe": doc.get("timeframe"),
+        }
         return base
 
     def run_status(self) -> dict[str, Any]:
@@ -1699,7 +1883,12 @@ class EvaluationService:
             artifacts[tid] = report["artifacts"]
         if cache_dirty:
             self._save_holdout_cache()
-        active_id = settings.strategy.template if settings.strategy.template in templates else None
+        current_settings = self.store.settings
+        active_id = (
+            current_settings.strategy.template
+            if current_settings.strategy.template in reports
+            else None
+        )
         latest: dict[str, Any] = {
             "schema_version": EVALUATION_SCHEMA_VERSION,
             "available": True,
@@ -1714,6 +1903,12 @@ class EvaluationService:
             "comparison_csv": "data/evaluation/comparison.csv",
             "verdict": (reports.get(active_id) or {}).get("verdict") if active_id else None,
             "artifacts": artifacts,
+            "evaluation_settings": {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "backtest_hash": _short_hash(settings.backtest.model_dump()),
+                "market_state_hash": _short_hash(_market_state_payload(settings.market_state)),
+            },
         }
         atomic_write_text(self.root / "latest.json", json.dumps(latest, indent=2, ensure_ascii=False) + "\n")
         atomic_write_text(self.root / "comparison.csv", comparison_csv(latest))

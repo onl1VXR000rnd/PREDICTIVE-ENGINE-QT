@@ -1189,3 +1189,128 @@ def test_engine_mt5_d1_fresh_with_broker_gmt_offset(tmp_path, store):
     assert doc["data_quality"]["fresh"] is True
     assert "stale_bar" not in doc["data_quality"]["missing"]
     assert doc["as_of_bar_close_utc"] == "2026-12-21T22:00:00Z"
+
+
+def test_walk_forward_insufficient_bars_lists_failed_criterion(store, feed):
+    from core.backtest import run_walk_forward
+    from core.labeling import CostModel
+
+    store.registry.load()
+    template = store.registry.templates["trend_follow"]
+    bars = feed.get_bars("XAUUSD", "M15", limit=30)
+    report = run_walk_forward(
+        bars=bars,
+        template=template,
+        backtest_cfg=store.settings.backtest,
+        market_cfg=store.settings.market_state,
+        symbol="XAUUSD",
+        timeframe="M15",
+        pip_size=0.01,
+        cost=CostModel(spread_pips=2.0),
+        generated_utc=ANCHOR_UTC,
+    )
+    assert report["verdict"] == "INSUFFICIENT_DATA"
+    criteria = report["release_gate"]["criteria"]
+    assert len(criteria) == 1
+    assert criteria[0]["id"] == "min_bars"
+    assert criteria[0]["passed"] is False
+    assert report["release_gate"]["failed_criteria"] == criteria
+    assert report["release_gate"]["insufficient_reasons"]
+    assert report["evaluation_settings"]["fingerprint"]
+
+
+def test_evaluation_latest_tracks_active_template_and_stale_settings(tmp_path, store, feed):
+    from core.backtest import EvaluationService
+    from core.broker_profile import BrokerProfileStore
+
+    bars = feed.get_bars("XAUUSD", "M15", limit=800)
+    bstore = BarStore(tmp_path / "bars")
+    bstore.upsert("XAUUSD", "M15", bars, now=ANCHOR_UTC)
+    profile = BrokerProfileStore(store=store, bar_store=bstore, clock=lambda: ANCHOR_UTC)
+    service = EvaluationService(
+        store=store,
+        bar_store=bstore,
+        profile=profile,
+        data_dir=tmp_path,
+        clock=lambda: ANCHOR_UTC,
+    )
+    assert service.start() is True
+    assert service.wait(timeout=30) is True
+
+    latest = service.latest()
+    assert latest["available"] is True
+    assert latest["stale"] is False
+    assert latest["active_template_id"] == "vol_regime_only"
+    gate = latest["active"]["release_gate"]
+    assert gate["failed_criteria"]
+    assert all(c["passed"] is False for c in gate["failed_criteria"])
+    assert gate["insufficient_reasons"]
+
+    payload = store.settings.model_dump()
+    payload["strategy"]["template"] = "trend_follow"
+    store.update_settings(payload)
+    switched = service.latest()
+    assert switched["active_template_id"] == "trend_follow"
+    assert switched["active"]["template_id"] == "trend_follow"
+    assert switched["verdict"] == switched["templates"]["trend_follow"]["verdict"]
+    assert switched["stale"] is False
+
+    payload = store.settings.model_dump()
+    payload["backtest"]["min_train_bars"] = int(payload["backtest"]["min_train_bars"]) + 10
+    store.update_settings(payload)
+    stale = service.latest()
+    assert stale["stale"] is True
+    assert any("backtest" in reason.lower() for reason in stale["stale_reasons"])
+
+
+def test_signal_overlay_exposes_failed_criteria_for_rejected_report(store):
+    from core.signal_engine import SignalEngine
+
+    store.registry.load()
+    template = store.registry.templates["trend_follow"]
+    bars = _uptrend_bars()
+    bar_close = bars[-1].open_time_utc + timedelta(minutes=15)
+    failed = [
+        {
+            "id": "oos_samples",
+            "label": "OOS test samples (development)",
+            "actual": 12,
+            "comparator": ">=",
+            "threshold": 30,
+            "scope": "development",
+            "passed": False,
+        }
+    ]
+    report = {
+        "verdict": "REJECTED",
+        "template_version": template.version,
+        "symbol": "XAUUSD",
+        "timeframe": "M15",
+        "release_gate": {
+            "verdict": "REJECTED",
+            "criteria": failed,
+            "failed_criteria": failed,
+            "insufficient_reasons": [],
+        },
+    }
+    fake = SimpleNamespace(
+        evaluation=SimpleNamespace(latest=lambda: {"templates": {"trend_follow": report}}),
+        bar_store=SimpleNamespace(get_bars=lambda symbol, timeframe, limit=1200: list(bars)),
+        model_under_review=lambda template_id: False,
+    )
+    overlay = SignalEngine._template_overlay(
+        fake,
+        template=template,
+        symbol="XAUUSD",
+        timeframe="M15",
+        bar_close=bar_close,
+        tf_seconds=900,
+        pip_size=0.01,
+        spread_pips=2.0,
+        settings=store.settings,
+        market_doc=None,
+    )
+    assert overlay["validated"] is False
+    assert overlay["direction"] == "UNCERTAIN"
+    assert overlay["failed_criteria"][0]["id"] == "oos_samples"
+    assert any("REJECTED" in blocker for blocker in overlay["blockers"])

@@ -498,3 +498,37 @@ def test_phase3_diagnostics_ea_online_drops_ea_offline(client):
     codes = {item["code"] for item in status["diagnostics"]}
     assert "EA_OFFLINE" not in codes
     assert status["health"]["ea_online"] is True
+
+
+def test_evaluation_summary_exposes_stale_and_failed_criteria(client):
+    import time
+
+    started = client.post("/api/v1/evaluation/run")
+    assert started.status_code == 202, started.text
+    body = None
+    for _ in range(150):
+        summary = client.get("/api/v1/evaluation/summary")
+        assert summary.status_code == 200
+        body = summary.json()
+        if body["run"]["state"] in ("done", "error"):
+            break
+        time.sleep(0.1)
+    assert body is not None and body["run"]["state"] == "done"
+    wf = body["walk_forward"]
+    assert wf["stale"] is False
+    assert wf["failed_criteria"]
+    assert wf["insufficient_reasons"]
+    assert wf["current_settings"]["template_id"] == "vol_regime_only"
+    assert wf["evaluated_settings"]["symbol"] == "XAUUSD"
+
+    payload = client.get("/api/v1/settings").json()["settings"]
+    payload["symbol"]["timeframe"] = "H4"
+    assert client.put("/api/v1/settings", json=payload).status_code == 200
+    summary = client.get("/api/v1/evaluation/summary").json()
+    stale = summary["walk_forward"]
+    assert stale["stale"] is True
+    assert any("Timeframe" in reason for reason in stale["stale_reasons"])
+    templates = client.get("/api/v1/templates").json()
+    entries = {t["id"]: t for t in templates["templates"]}
+    assert entries["vol_regime_only"]["release_status"] == "stale"
+    assert entries["vol_regime_only"]["stale"] is True
