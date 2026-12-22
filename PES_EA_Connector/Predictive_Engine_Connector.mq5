@@ -93,6 +93,17 @@ int PeChartTimeframeValid()
    return (StringLen(PeTfToString((ENUM_TIMEFRAMES)_Period)) > 0) ? 1 : 0;
 }
 
+string PeTfDisplay(const ENUM_TIMEFRAMES tf)
+{
+   string tfText = PeTfToString(tf);
+   if(StringLen(tfText) > 0)
+      return tfText;
+   string raw = EnumToString(tf);
+   if(StringFind(raw, "PERIOD_", 0) == 0)
+      return StringSubstr(raw, 7);
+   return raw;
+}
+
 ENUM_BASE_CORNER PeCorner()
 {
    if(InpHudCorner == 1)
@@ -453,7 +464,7 @@ void PeUpdateHud()
 {
    if(!InpShowHud)
       return;
-   string chartTf = PeTfToString((ENUM_TIMEFRAMES)_Period);
+   string chartTf = PeTfDisplay((ENUM_TIMEFRAMES)_Period);
    string lines[];
    color  colors[];
    ArrayResize(lines, 0);
@@ -463,7 +474,7 @@ void PeUpdateHud()
    color statusColor = clrSilver;
    if(g_engineStatus == "ONLINE")
       statusColor = clrLime;
-   else if(g_engineStatus == "MISMATCH")
+   else if(g_engineStatus == "MISMATCH" || g_engineStatus == "TF UNSUPPORTED")
       statusColor = clrOrange;
    else
       statusColor = clrTomato;
@@ -542,11 +553,6 @@ void PeUpdateHud()
 //+------------------------------------------------------------------+
 int OnInit()
 {
-   if(!PeChartTimeframeValid())
-   {
-      Print("PREDICTIVE ENGINE: unsupported chart timeframe. Use M5, M15, M30, H1, H4 or D1.");
-      return INIT_PARAMETERS_INCORRECT;
-   }
    if(InpHeartbeatSeconds < 1)
       Print("PREDICTIVE ENGINE: InpHeartbeatSeconds < 1, fallback ke 5.");
    g_gmtOffsetMinutes = PeGmtOffsetMinutes();
@@ -559,6 +565,18 @@ int OnInit()
    g_tickHeartbeat = nowTick;
    g_tickPoll = nowTick;
    g_tickSnapshot = nowTick;
+
+   //--- Timeframe tidak didukung engine: tetap attach dan tampilkan HUD peringatan,
+   //--- jangan pernah gagal init (EA akan dibuang dari chart saat timeframe diganti).
+   if(!PeChartTimeframeValid())
+   {
+      g_engineStatus = "TF UNSUPPORTED";
+      g_lastError = "Chart timeframe " + PeTfDisplay((ENUM_TIMEFRAMES)_Period) + " is not supported; switch to M5, M15, M30, H1, H4 or D1.";
+      EventSetTimer(1);
+      PeLog(1, "EA initialized on " + _Symbol + " " + PeTfDisplay((ENUM_TIMEFRAMES)_Period) + " (unsupported timeframe, HUD only)");
+      PeUpdateHud();
+      return INIT_SUCCEEDED;
+   }
 
    if(PeSendHandshake())
       PeFetchConfig();
@@ -585,6 +603,12 @@ void OnTick()
 
 void OnTimer()
 {
+   if(!PeChartTimeframeValid())
+   {
+      PeUpdateHud();
+      return;
+   }
+
    uint nowTick = GetTickCount();
 
    //--- Retry handshake tiap 5 detik selama belum tersambung
