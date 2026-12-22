@@ -50,6 +50,9 @@ string   g_engineHealth       = "";        // OK | DEGRADED | ERROR (dari blok e
 string   g_engineFeed         = "";        // mt5 | fixture
 string   g_engineReasons      = "";        // status_reasons digabung "; "
 string   g_lastError          = "";
+int      g_contextRev         = 0;         // context_rev terakhir dari engine (anti ping-pong)
+string   g_lastCtxSymbol      = "";
+string   g_lastCtxTf          = "";
 int      g_gmtOffsetMinutes   = 0;
 uint     g_tickHandshake      = 0;
 uint     g_tickHeartbeat      = 0;
@@ -203,6 +206,141 @@ void PeApplyEngineStatus(const string engineObj)
 }
 
 //+------------------------------------------------------------------+
+//| Sinkronisasi konteks dua arah (Fase 2)                           |
+//+------------------------------------------------------------------+
+ENUM_TIMEFRAMES PeStringToTf(const string tf)
+{
+   if(tf == "M5")
+      return PERIOD_M5;
+   if(tf == "M15")
+      return PERIOD_M15;
+   if(tf == "M30")
+      return PERIOD_M30;
+   if(tf == "H1")
+      return PERIOD_H1;
+   if(tf == "H4")
+      return PERIOD_H4;
+   if(tf == "D1")
+      return PERIOD_D1;
+   return PERIOD_CURRENT;
+}
+
+void PeSaveContextRev(const int rev)
+{
+   if(rev <= 0)
+      return;
+   g_contextRev = rev;
+   GlobalVariableSet("PE_CONTEXT_REV", (double)rev);
+}
+
+//--- Tandai transisi konteks (chart sedang dipindah oleh engine). Selama transisi,
+//--- 409 SYMBOL_MISMATCH ditampilkan sebagai SYNCING, bukan error permanen.
+void PeMarkCtxSyncing(const int seconds)
+{
+   datetime until = TimeGMT() + seconds;
+   GlobalVariableSet("PE_CTX_PENDING_UNTIL", (double)until);
+   g_engineStatus = "SYNCING";
+}
+
+void PeClearCtxSyncing()
+{
+   GlobalVariableDel("PE_CTX_PENDING_UNTIL");
+}
+
+bool PeCtxSyncingActive()
+{
+   if(!GlobalVariableCheck("PE_CTX_PENDING_UNTIL"))
+      return false;
+   datetime until = (datetime)GlobalVariableGet("PE_CTX_PENDING_UNTIL");
+   if(TimeGMT() > until)
+   {
+      GlobalVariableDel("PE_CTX_PENDING_UNTIL");
+      return false;
+   }
+   return true;
+}
+
+//--- Laporkan konteks chart saat ini ke engine bila berubah (user ganti chart/timeframe).
+void PeReportContextObserved()
+{
+   string brokerSym = _Symbol;
+   string tfStr = PeTfToString((ENUM_TIMEFRAMES)_Period);
+   if(StringLen(tfStr) == 0)
+      return;
+   if(brokerSym == g_lastCtxSymbol && tfStr == g_lastCtxTf)
+      return;
+   g_lastCtxSymbol = brokerSym;
+   g_lastCtxTf = tfStr;
+
+   string body = "{";
+   body += "\"symbol\":" + PeJStr(brokerSym);
+   body += ",\"timeframe\":" + PeJStr(tfStr);
+   body += ",\"context_rev\":" + IntegerToString(g_contextRev);
+   body += ",\"observed_at\":" + PeJStr(PeIsoUtc(TimeGMT()));
+   body += "}";
+   string resp = "";
+   int lerr = 0;
+   int code = PeHttpPost(PeEngineUrl("/api/v1/ea/context"), body, resp, lerr, 2000);
+   if(code == 200)
+   {
+      PeClearCtxSyncing();
+      string ctxObj = PeJsonGetObject(resp, "context");
+      PeSaveContextRev((int)PeJsonGetNumber(ctxObj, "context_rev", 0.0, 0));
+      string accepted = PeJsonGetString(resp, "accepted", 0);
+      string reason = PeJsonGetString(resp, "reason", 0);
+      if(accepted == "true")
+         PeLog(1, "context accepted by engine: " + brokerSym + " " + tfStr + " rev " + IntegerToString(g_contextRev));
+      else if(reason == "debounce_echo")
+         PeLog(2, "context report ignored (debounce echo)");
+   }
+   else if(code > 0)
+      PeLog(2, "context report HTTP " + IntegerToString(code));
+}
+
+//--- Engine meminta pindah konteks (dari WebUI atau chart lain): pindahkan chart.
+void PeApplyServerContext(const string ctxJson)
+{
+   string symbol = PeJsonGetString(ctxJson, "broker_symbol", 0);
+   if(StringLen(symbol) == 0)
+      symbol = PeJsonGetString(ctxJson, "symbol", 0);
+   string tfStr = PeJsonGetString(ctxJson, "timeframe", 0);
+   int rev = (int)PeJsonGetNumber(ctxJson, "context_rev", 0.0, 0);
+   if(StringLen(symbol) == 0 || StringLen(tfStr) == 0)
+      return;
+   //--- Simpan context_rev lebih dulu (anti ping-pong): laporan chart setelah
+   //--- switch membawa rev yang sama sehingga backend melihat "unchanged".
+   PeSaveContextRev(rev);
+   ENUM_TIMEFRAMES tf = PeStringToTf(tfStr);
+   if(tf == PERIOD_CURRENT)
+      return;
+   if(symbol == _Symbol && tf == (ENUM_TIMEFRAMES)_Period)
+   {
+      PeClearCtxSyncing();
+      return;
+   }
+   PeMarkCtxSyncing(30);
+   PeUpdateHud();
+   PeLog(1, "engine requested context " + symbol + " " + tfStr + " (rev " + IntegerToString(rev) + "); switching chart");
+   if(!SymbolSelect(symbol, true))
+   {
+      PeClearCtxSyncing();
+      g_engineStatus = "MISMATCH";
+      g_lastError = "broker symbol not available: " + symbol;
+      PeUpdateHud();
+      PeLog(0, "SymbolSelect failed for " + symbol + ": " + IntegerToString(GetLastError()));
+      return;
+   }
+   if(!ChartSetSymbolPeriod(0, symbol, tf))
+   {
+      PeClearCtxSyncing();
+      g_engineStatus = "MISMATCH";
+      g_lastError = "chart switch failed: " + IntegerToString(GetLastError());
+      PeUpdateHud();
+      PeLog(0, "ChartSetSymbolPeriod failed: " + IntegerToString(GetLastError()));
+   }
+}
+
+//+------------------------------------------------------------------+
 //| Perintah kontrol non-trading (allowlist engine)                  |
 //+------------------------------------------------------------------+
 void PeSendCommandResult(const string cmdId, const string cmdType, const string status, const string err)
@@ -225,8 +363,22 @@ void PeSendCommandResult(const string cmdId, const string cmdType, const string 
       PeLog(1, "command result failed (" + IntegerToString(cmdId == "" ? 0 : 1) + "): " + PeHttpErrorText(code, lerr));
 }
 
-bool PeCmdSyncContext(string &err)
+bool PeCmdSyncContext(string &err, const string paramsJson = "")
 {
+   //--- Bila perintah membawa target symbol/timeframe berbeda, pindahkan chart.
+   if(StringLen(paramsJson) > 0)
+   {
+      string targetSym = PeJsonGetString(paramsJson, "broker_symbol", 0);
+      if(StringLen(targetSym) == 0)
+         targetSym = PeJsonGetString(paramsJson, "symbol", 0);
+      string targetTf = PeJsonGetString(paramsJson, "timeframe", 0);
+      ENUM_TIMEFRAMES tf = PeStringToTf(targetTf);
+      if(StringLen(targetSym) > 0 && tf != PERIOD_CURRENT && (targetSym != _Symbol || tf != (ENUM_TIMEFRAMES)_Period))
+      {
+         PeApplyServerContext(paramsJson);
+         return true;
+      }
+   }
    //--- Sinkron ulang konteks: handshake + snapshot dengan chart aktif sekarang.
    if(!PeSendHandshake())
    {
@@ -252,7 +404,7 @@ bool PeCmdRecompute(string &err)
    return false;
 }
 
-void PeExecuteControlCommand(const string cmdId, const string cmdType, const bool viaSocket)
+void PeExecuteControlCommand(const string cmdId, const string cmdType, const bool viaSocket, const string paramsJson = "")
 {
    if(StringLen(cmdId) == 0 || StringLen(cmdType) == 0)
       return;
@@ -271,7 +423,7 @@ void PeExecuteControlCommand(const string cmdId, const string cmdType, const boo
    if(cmdType == "ping")
       ok = true;
    else if(cmdType == "sync_context")
-      ok = PeCmdSyncContext(err);
+      ok = PeCmdSyncContext(err, paramsJson);
    else if(cmdType == "recompute")
       ok = PeCmdRecompute(err);
    else
@@ -306,7 +458,7 @@ void PePollCommands()
    if(code == 200)
    {
       string cmdObj = PeJsonGetObject(resp, "command");
-      PeExecuteControlCommand(PeJsonGetString(cmdObj, "command_id", 0), PeJsonGetString(cmdObj, "type", 0), false);
+      PeExecuteControlCommand(PeJsonGetString(cmdObj, "command_id", 0), PeJsonGetString(cmdObj, "type", 0), false, PeJsonGetObject(cmdObj, "params"));
       return;
    }
    if(code > 0)
@@ -346,6 +498,7 @@ bool PeSendHandshake()
       g_handshakeOk = true;
       g_engineStatus = "ONLINE";
       g_lastError = "";
+      PeClearCtxSyncing();
       PeApplyEngineStatus(PeJsonGetObject(resp, "engine"));
       string sockObj = PeJsonGetObject(resp, "socket");
       if(StringLen(sockObj) > 0 && PeJsonGetString(sockObj, "enabled", 0) == "true")
@@ -418,6 +571,12 @@ void PeSendHeartbeat()
    if(code == 409)
    {
       //--- 409 = chart tidak cocok dengan konteks aktif engine
+      if(PeCtxSyncingActive())
+      {
+         g_engineStatus = "SYNCING";
+         g_lastError = "syncing context (" + _Symbol + " " + PeTfToString((ENUM_TIMEFRAMES)_Period) + ")";
+         return;
+      }
       g_engineStatus = "MISMATCH";
       g_lastError = "chart mismatch: " + (_Symbol + " " + PeTfToString((ENUM_TIMEFRAMES)_Period));
       return;
@@ -580,6 +739,15 @@ void PePollSignal()
    if(code == 409)
    {
       //--- Symbol/timeframe chart tidak cocok dengan konteks aktif engine
+      if(PeCtxSyncingActive())
+      {
+         g_engineStatus = "SYNCING";
+         g_sigStatusReasons = "Syncing chart to engine active symbol/timeframe...";
+         g_sigAction = "WAIT";
+         g_sigGate = "WAIT";
+         g_lastError = "syncing context (409)";
+         return;
+      }
       g_engineStatus = "MISMATCH";
       g_sigStatusReasons = "Chart does not match engine active symbol/timeframe (HTTP 409)";
       g_sigAction = "WAIT";
@@ -721,6 +889,12 @@ int OnInit()
    g_engineFeed = "";
    g_engineReasons = "";
    g_lastError = "";
+   g_lastCtxSymbol = "";
+   g_lastCtxTf = "";
+   if(GlobalVariableCheck("PE_CONTEXT_REV"))
+      g_contextRev = (int)GlobalVariableGet("PE_CONTEXT_REV");
+   if(PeCtxSyncingActive())
+      g_engineStatus = "SYNCING";
 
    uint nowTick = GetTickCount();
    g_tickHandshake = nowTick;
@@ -773,6 +947,9 @@ void OnTimer()
    }
 
    uint nowTick = GetTickCount();
+
+   //--- Laporkan perubahan chart/timeframe ke engine (hanya saat berubah).
+   PeReportContextObserved();
 
    //--- Retry handshake tiap 5 detik selama belum tersambung
    if(!g_handshakeOk && (uint)(nowTick - g_tickHandshake) >= 5000)

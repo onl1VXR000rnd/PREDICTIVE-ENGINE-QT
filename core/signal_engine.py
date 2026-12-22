@@ -328,6 +328,18 @@ class EaSession:
             snapshot = self._state.last_snapshot
             return copy.deepcopy(snapshot) if snapshot is not None else None
 
+    def context_snapshot(self, now: datetime | None = None) -> dict[str, Any]:
+        now = now or self._clock()
+        online = self.is_online(now)
+        with self._lock:
+            state = self._state
+            return {
+                "online": online,
+                "ea_version": state.ea_version,
+                "chart_symbol": state.chart_symbol,
+                "chart_timeframe": state.chart_timeframe,
+            }
+
     def state_snapshot(self, now: datetime | None = None) -> dict[str, Any]:
         now = now or self._clock()
         with self._lock:

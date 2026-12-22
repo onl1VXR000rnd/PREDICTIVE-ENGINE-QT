@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import time
 from datetime import datetime
@@ -34,6 +35,7 @@ from core.bar_store import BarStore
 from core.broker_profile import BrokerProfileError, BrokerProfileStore
 from core.commands import COMMAND_TYPES, CommandError, CommandStore
 from core.config import REPO_ROOT, ConfigError, ConfigStore, SettingsValidationError
+from core.context import ContextStore
 from core.contracts import ContractError, format_utc, validate_document
 from core.data_feed import DataFeed, FixtureFeed
 from core.ea_socket import EaSocketServer, new_session_token
@@ -117,6 +119,16 @@ class EaHeartbeatRequest(BaseModel):
         return value
 
 
+class EaContextRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbol: str = Field(pattern=_SYMBOL_PATTERN)
+    timeframe: Literal["M5", "M15", "M30", "H1", "H4", "D1"]
+    context_rev: int = Field(default=0, ge=0)
+    observed_at: str | None = Field(default=None, pattern=_UTC_PATTERN)
+    origin: Literal["ea"] = "ea"
+
+
 class EaSignalAckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -180,7 +192,129 @@ def create_app(
     )
 
     commands = CommandStore(resolved_data_dir / "db" / "commands.sqlite")
+    settings = store.settings
+    context_store = ContextStore(
+        resolved_data_dir / "context.json",
+        initial_symbol=settings.symbol.symbol,
+        initial_timeframe=settings.symbol.timeframe,
+        initial_broker_symbol=f"{settings.symbol.symbol}{settings.symbol.broker_suffix}",
+        clock=clock,
+    )
+    if context_store.apply_webui(
+        symbol=settings.symbol.symbol,
+        timeframe=settings.symbol.timeframe,
+        broker_symbol=f"{settings.symbol.symbol}{settings.symbol.broker_suffix}",
+        now=clock(),
+    )[1]:
+        pass  # settings.yaml berbeda dari context.json -> context.json disinkronkan
     socket_token = new_session_token()
+
+    def normalize_ea_symbol(raw_symbol: str, suffix: str) -> str | None:
+        symbol = (raw_symbol or "").strip().upper()
+        if suffix and symbol.endswith(suffix.upper()) and len(symbol) > len(suffix):
+            symbol = symbol[: -len(suffix)]
+        if not re.fullmatch(_SYMBOL_PATTERN, symbol):
+            return None
+        return symbol
+
+    def context_with_sync() -> dict[str, Any]:
+        ctx = context_store.snapshot()
+        ea_state = ea.context_snapshot(clock())
+        syncing = False
+        chart_symbol = ea_state.get("chart_symbol") or ""
+        if ea_state.get("online") and chart_symbol:
+            suffix = store.settings.symbol.broker_suffix
+            chart_base = normalize_ea_symbol(chart_symbol, suffix) or chart_symbol.upper()
+            if chart_base != ctx["symbol"] or (ea_state.get("chart_timeframe") or "") != ctx["timeframe"]:
+                syncing = True
+        out = dict(ctx)
+        out["syncing"] = syncing
+        out["ea_chart_symbol"] = ea_state.get("chart_symbol")
+        out["ea_chart_timeframe"] = ea_state.get("chart_timeframe")
+        return out
+
+    def publish_context_changed(ctx: dict[str, Any], origin: str) -> None:
+        bus.publish(
+            "INFO",
+            "context.changed",
+            f"Active context changed to {ctx['symbol']}/{ctx['timeframe']} "
+            f"(rev {ctx['context_rev']}, origin {origin}).",
+            data=dict(ctx),
+        )
+
+    def apply_ea_context(message: dict[str, Any], *, source: str = "http") -> dict[str, Any]:
+        now = clock()
+        current_settings = store.settings
+        suffix = current_settings.symbol.broker_suffix
+        raw_symbol = str(message.get("symbol") or "")
+        base_symbol = normalize_ea_symbol(raw_symbol, suffix)
+        if base_symbol is None:
+            raise ApiError(422, "VALIDATION_ERROR", "Invalid symbol in EA context.", {"symbol": "invalid"})
+        timeframe = str(message.get("timeframe") or "")
+        if timeframe not in ("M5", "M15", "M30", "H1", "H4", "D1"):
+            raise ApiError(422, "VALIDATION_ERROR", "Invalid timeframe in EA context.", {"timeframe": "invalid"})
+        try:
+            incoming_rev = int(message.get("context_rev") or 0)
+        except (TypeError, ValueError):
+            incoming_rev = 0
+        broker_symbol = raw_symbol.upper() if raw_symbol.upper().endswith(suffix.upper()) and suffix else f"{base_symbol}{suffix}"
+        snap, accepted, reason = context_store.apply_ea(
+            symbol=base_symbol,
+            timeframe=timeframe,
+            broker_symbol=broker_symbol,
+            incoming_rev=incoming_rev,
+            now=now,
+        )
+        if accepted:
+            raw = store.raw_settings()
+            raw["symbol"]["symbol"] = snap["symbol"]
+            raw["symbol"]["timeframe"] = snap["timeframe"]
+            store.update_settings(raw)
+            publish_context_changed(snap, "ea")
+        bus.publish(
+            "INFO",
+            "ea.context",
+            f"EA context {raw_symbol}/{timeframe} via {source}: "
+            + ("accepted" if accepted else f"ignored ({reason})")
+            + ".",
+            data={
+                "symbol": base_symbol,
+                "timeframe": timeframe,
+                "context_rev": snap["context_rev"],
+                "accepted": accepted,
+                "reason": reason,
+                "source": source,
+            },
+        )
+        return {"accepted": accepted, "reason": reason, "context": context_with_sync()}
+
+    def enqueue_command(command_type: str, params: dict[str, Any], idempotency_key: str) -> tuple[dict[str, Any], bool]:
+        now = clock()
+        doc, created = commands.create(
+            command_type=command_type,
+            params=params,
+            idempotency_key=idempotency_key,
+            now=now,
+            ttl_seconds=store.settings.ea.command_ttl_seconds,
+        )
+        if created:
+            bus.publish(
+                "INFO",
+                "command.created",
+                f"Control command {doc['command_id']} ({doc['type']}) created.",
+                data={"command_id": doc["command_id"], "type": doc["type"]},
+            )
+            if ea_socket.has_clients():
+                ea_socket.push_command(doc)
+                doc = commands.mark_delivered(doc["command_id"], now=now)
+                bus.publish(
+                    "INFO",
+                    "command.delivered",
+                    f"Command {doc['command_id']} ({doc['type']}) delivered via control socket.",
+                    data={"command_id": doc["command_id"], "type": doc["type"], "channel": "socket"},
+                )
+        return doc, created
+
     ea_socket = EaSocketServer(
         host=settings.ea.socket_host,
         port=settings.ea.socket_port,
@@ -188,6 +322,7 @@ def create_app(
         commands=commands,
         bus=bus,
         clock=clock,
+        on_context=lambda message: apply_ea_context(message, source="socket"),
     )
 
     @asynccontextmanager
@@ -222,6 +357,7 @@ def create_app(
     app.state.ea = ea
     app.state.engine = engine
     app.state.commands = commands
+    app.state.context = context_store
     app.state.ea_socket = ea_socket
     app.state.socket_session_token = socket_token
     app.state.evaluation = engine.evaluation
@@ -387,6 +523,7 @@ def create_app(
             "history_quality": bar_store.stats(current.symbol.symbol, current.symbol.timeframe),
             "sync": engine.last_sync(),
             "ea": ea.state_snapshot(now),
+            "context": context_with_sync(),
         }
 
     # ------------------------------------------------------- broker & data L0
@@ -627,8 +764,43 @@ def create_app(
             payload = await request.json()
         except Exception as exc:
             raise ApiError(400, "INVALID_JSON", "Request body must be valid JSON.") from exc
+        old_settings = store.settings
         updated, diff = store.update_settings(payload)
-        return {"settings": updated.model_dump(mode="json"), "diff": diff}
+        context_info = None
+        sync_command_id = None
+        old_key = (old_settings.symbol.symbol, old_settings.symbol.timeframe, old_settings.symbol.broker_suffix)
+        new_key = (updated.symbol.symbol, updated.symbol.timeframe, updated.symbol.broker_suffix)
+        if new_key != old_key:
+            broker_symbol = f"{updated.symbol.symbol}{updated.symbol.broker_suffix}"
+            ctx, changed = context_store.apply_webui(
+                symbol=updated.symbol.symbol,
+                timeframe=updated.symbol.timeframe,
+                broker_symbol=broker_symbol,
+                now=clock(),
+            )
+            if changed:
+                publish_context_changed(ctx, "webui")
+                cmd, _created = enqueue_command(
+                    "sync_context",
+                    {
+                        "symbol": ctx["symbol"],
+                        "broker_symbol": ctx["broker_symbol"],
+                        "timeframe": ctx["timeframe"],
+                        "context_rev": ctx["context_rev"],
+                    },
+                    f"context-sync-{ctx['context_rev']}-{ctx['symbol']}-{ctx['timeframe']}",
+                )
+                sync_command_id = cmd["command_id"]
+                ea_socket.push_context(ctx)
+                context_info = ctx
+        result: dict[str, Any] = {
+            "settings": updated.model_dump(mode="json"),
+            "diff": diff,
+            "context": context_with_sync(),
+        }
+        if context_info is not None:
+            result["sync_command_id"] = sync_command_id
+        return result
 
     @app.get("/api/v1/templates", tags=["settings"])
     def get_templates() -> dict[str, Any]:
@@ -718,9 +890,13 @@ def create_app(
             "schema_version": SCHEMA_VERSION,
             **result,
             "context": {
-                "symbol": current.symbol.symbol,
+                "symbol": context_store.snapshot()["symbol"],
                 "broker_symbol": active_broker_symbol,
-                "timeframe": current.symbol.timeframe,
+                "timeframe": context_store.snapshot()["timeframe"],
+                "context_rev": context_store.snapshot()["context_rev"],
+                "updated_by": context_store.snapshot()["updated_by"],
+                "updated_utc": context_store.snapshot()["updated_utc"],
+                "syncing": context_with_sync()["syncing"],
                 "requested_symbol": requested_symbol,
                 "requested_timeframe": requested_timeframe,
                 "symbol_match": requested_symbol in (current.symbol.symbol, active_broker_symbol),
@@ -798,31 +974,14 @@ def create_app(
             raise ApiError(422, "VALIDATION_ERROR", "Request body must be a JSON object.")
         command_type = payload.get("type")
         params = payload.get("params") or {}
-        doc, created = commands.create(
-            command_type=command_type,  # type: ignore[arg-type]
-            params=params,
-            idempotency_key=idempotency_key,
-            now=now,
-            ttl_seconds=store.settings.ea.command_ttl_seconds,
-        )
+        doc, created = enqueue_command(command_type, params, idempotency_key)
         if created:
-            bus.publish(
-                "INFO",
-                "command.created",
-                f"Control command {doc['command_id']} ({doc['type']}) created.",
-                data={"command_id": doc["command_id"], "type": doc["type"]},
-            )
-            if ea_socket.has_clients():
-                ea_socket.push_command(doc)
-                doc = commands.mark_delivered(doc["command_id"], now=now)
-                bus.publish(
-                    "INFO",
-                    "command.delivered",
-                    f"Command {doc['command_id']} ({doc['type']}) delivered via control socket.",
-                    data={"command_id": doc["command_id"], "type": doc["type"], "channel": "socket"},
-                )
             return JSONResponse(status_code=202, content=doc)
         return JSONResponse(status_code=200, content=doc)
+
+    @app.post("/api/v1/ea/context", tags=["ea"])
+    def ea_context(payload: EaContextRequest) -> dict[str, Any]:
+        return apply_ea_context(payload.model_dump(exclude_none=True), source="http")
 
     @app.post("/api/v1/ea/commands/next", tags=["ea"])
     def next_command(payload: dict[str, Any] | None = None) -> JSONResponse:

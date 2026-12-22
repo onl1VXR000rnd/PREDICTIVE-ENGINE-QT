@@ -130,6 +130,24 @@ Expected:
 curl.exe "http://127.0.0.1:8089/api/v1/signal?symbol=EURUSD&timeframe=M15"
 ```
 
+## 6b. Context sync checks (Phase 2)
+
+- Change timeframe in the WebUI title bar (for example M15 to H1) while the EA
+  is attached: the chart switches to H1, the HUD shows `SYNCING` briefly then
+  `ONLINE`, and `GET /api/v1/status` shows `context.context_rev` increased with
+  `updated_by: "webui"` and `syncing: false`.
+- Change the chart timeframe in MT5 (for example H1 to M30) while the engine
+  runs: the WebUI status bar updates to M30 and `config/settings.yaml` is
+  updated; `GET /api/v1/status` shows `updated_by: "ea"`.
+- Within 2 s after a WebUI change, the old chart reporting its old context is
+  ignored (`reason: "debounce_echo"`) instead of pulling the context back
+  (no ping-pong).
+- During a chart switch a transient 409 shows `SYNCING` in the HUD, not
+  `MISMATCH`.
+- `curl.exe http://127.0.0.1:8089/api/v1/status` includes `context` with
+  `symbol`, `broker_symbol`, `timeframe`, `context_rev`, `updated_by`,
+  `updated_utc`, `syncing`.
+
 ## 7. Settings and safety
 
 - `PUT /api/v1/settings` with `risk.risk_pct = 999` returns 422 with

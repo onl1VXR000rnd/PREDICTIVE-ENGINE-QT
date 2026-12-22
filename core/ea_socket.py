@@ -44,6 +44,7 @@ class EaSocketServer:
         bus: EventBus,
         clock: Callable[[], datetime],
         max_clients: int = DEFAULT_MAX_CLIENTS,
+        on_context: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._host = host
         self._port = port
@@ -51,6 +52,7 @@ class EaSocketServer:
         self._commands = commands
         self._bus = bus
         self._clock = clock
+        self._on_context = on_context
         self._max_clients = max_clients
         self._server: asyncio.AbstractServer | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -169,6 +171,28 @@ class EaSocketServer:
         except RuntimeError:
             pass
 
+    def push_context(self, ctx: dict[str, Any]) -> None:
+        """Umumkan konteks aktif baru ke EA lewat socket (anti ping-pong via context_rev)."""
+
+        loop = self._loop
+        if loop is None or self._server is None:
+            return
+        payload = {
+            "type": "context",
+            "symbol": ctx.get("symbol"),
+            "broker_symbol": ctx.get("broker_symbol"),
+            "timeframe": ctx.get("timeframe"),
+            "context_rev": ctx.get("context_rev"),
+        }
+
+        def _schedule() -> None:
+            loop.create_task(self._broadcast(payload))
+
+        try:
+            loop.call_soon_threadsafe(_schedule)
+        except RuntimeError:
+            pass
+
     async def _broadcast(self, message: dict[str, Any]) -> None:
         payload = json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
         with self._clients_lock:
@@ -273,16 +297,22 @@ class EaSocketServer:
                 data={"command_id": doc["command_id"], "type": doc["type"], "status": doc["status"], "error": doc["error"]},
             )
         elif msg_type == "context":
-            self._bus.publish(
-                "INFO",
-                "ea.context",
-                "EA synced active context.",
-                data={
-                    "symbol": message.get("symbol"),
-                    "timeframe": message.get("timeframe"),
-                    "context_rev": message.get("context_rev"),
-                },
-            )
+            if self._on_context is not None:
+                try:
+                    self._on_context(message)
+                except Exception as exc:  # pragma: no cover - defensive
+                    self._recent_errors.append(f"context handler error: {type(exc).__name__}: {exc}")
+            else:
+                self._bus.publish(
+                    "INFO",
+                    "ea.context",
+                    "EA synced active context.",
+                    data={
+                        "symbol": message.get("symbol"),
+                        "timeframe": message.get("timeframe"),
+                        "context_rev": message.get("context_rev"),
+                    },
+                )
         elif msg_type == "pong":
             return
         elif msg_type == "hello":

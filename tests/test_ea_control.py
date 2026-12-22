@@ -287,3 +287,237 @@ def test_socket_server_reports_bind_failure(tmp_path, monkeypatch):
         commands.close()
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+# --------------------------------------------------- context sync (Fase 2)
+def _settings_payload(client, **overrides):
+    payload = json.loads(json.dumps(client.get("/api/v1/settings").json()["settings"]))
+    for path, value in overrides.items():
+        section, field = path.split(".", 1)
+        payload[section][field] = value
+    return payload
+
+
+def test_webui_context_change_pushes_sync_command(client):
+    r = client.put(
+        "/api/v1/settings",
+        json=_settings_payload(client, **{"symbol.symbol": "EURUSD", "symbol.timeframe": "H1"}),
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    ctx = body["context"]
+    assert ctx["symbol"] == "EURUSD"
+    assert ctx["timeframe"] == "H1"
+    assert ctx["context_rev"] == 2
+    assert ctx["updated_by"] == "webui"
+    assert ctx["syncing"] is False
+    sync_id = body["sync_command_id"]
+
+    command = client.get(f"/api/v1/ea/commands/{sync_id}").json()
+    assert command["type"] == "sync_context"
+    assert command["params"]["symbol"] == "EURUSD"
+    assert command["params"]["timeframe"] == "H1"
+    assert command["params"]["context_rev"] == 2
+    assert command["status"] == "pending"
+
+    types = {e["type"] for e in client.get("/api/v1/logs?limit=100").json()["events"]}
+    assert {"context.changed", "command.created"} <= types
+
+    status = client.get("/api/v1/status").json()
+    assert status["context"]["symbol"] == "EURUSD"
+    assert status["context"]["timeframe"] == "H1"
+    assert status["context"]["context_rev"] == 2
+
+    unchanged = client.put("/api/v1/settings", json=_settings_payload(client))
+    assert unchanged.status_code == 200
+    assert unchanged.json()["context"]["context_rev"] == 2
+    assert "sync_command_id" not in unchanged.json()
+
+
+def test_ea_context_report_updates_settings_and_context(client):
+    r = client.post("/api/v1/ea/context", json={"symbol": "XAUUSD", "timeframe": "H1", "context_rev": 0})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["accepted"] is True
+    assert body["reason"] == "applied"
+    assert body["context"]["symbol"] == "XAUUSD"
+    assert body["context"]["timeframe"] == "H1"
+    assert body["context"]["context_rev"] == 2
+    assert body["context"]["updated_by"] == "ea"
+
+    settings = client.get("/api/v1/settings").json()["settings"]
+    assert settings["symbol"]["timeframe"] == "H1"
+
+    again = client.post("/api/v1/ea/context", json={"symbol": "XAUUSD", "timeframe": "H1", "context_rev": 2})
+    assert again.status_code == 200
+    assert again.json()["accepted"] is False
+    assert again.json()["reason"] == "unchanged"
+
+    types = {e["type"] for e in client.get("/api/v1/logs?limit=100").json()["events"]}
+    assert "context.changed" in types
+
+    bad = client.post("/api/v1/ea/context", json={"symbol": "XAUUSD", "timeframe": "W1"})
+    assert bad.status_code == 422
+
+
+def test_ea_context_echo_debounced_after_webui_push(client):
+    r = client.put(
+        "/api/v1/settings",
+        json=_settings_payload(client, **{"symbol.timeframe": "H4"}),
+    )
+    assert r.status_code == 200, r.text
+    rev = r.json()["context"]["context_rev"]
+    assert rev == 2
+
+    echo = client.post("/api/v1/ea/context", json={"symbol": "XAUUSD", "timeframe": "M15", "context_rev": rev})
+    assert echo.status_code == 200, echo.text
+    assert echo.json()["accepted"] is False
+    assert echo.json()["reason"] == "debounce_echo"
+    assert echo.json()["context"]["timeframe"] == "H4"
+    assert echo.json()["context"]["context_rev"] == rev
+    assert client.get("/api/v1/settings").json()["settings"]["symbol"]["timeframe"] == "H4"
+
+    newer = client.post("/api/v1/ea/context", json={"symbol": "XAUUSD", "timeframe": "M15", "context_rev": rev + 3})
+    assert newer.status_code == 200, newer.text
+    assert newer.json()["accepted"] is True
+    assert newer.json()["reason"] == "applied"
+    assert newer.json()["context"]["timeframe"] == "M15"
+    assert newer.json()["context"]["context_rev"] == rev + 4
+    assert newer.json()["context"]["updated_by"] == "ea"
+
+
+def test_context_store_debounce_persistence_and_rev(tmp_path):
+    from core.context import DEBOUNCE_SECONDS, ContextStore
+
+    t0 = ANCHOR_UTC
+    path = tmp_path / "context.json"
+    store = ContextStore(
+        path,
+        initial_symbol="XAUUSD",
+        initial_timeframe="M15",
+        initial_broker_symbol="XAUUSD",
+        clock=lambda: t0,
+    )
+    assert store.snapshot()["context_rev"] == 1
+    assert store.snapshot()["updated_by"] == "init"
+    assert json.loads(path.read_text(encoding="utf-8"))["symbol"] == "XAUUSD"
+
+    snap, changed = store.apply_webui(symbol="EURUSD", timeframe="H1", broker_symbol="EURUSD", now=t0)
+    assert changed is True
+    assert snap["context_rev"] == 2
+    assert snap["updated_by"] == "webui"
+
+    snap, changed = store.apply_webui(symbol="EURUSD", timeframe="H1", broker_symbol="EURUSD", now=t0)
+    assert changed is False
+    assert snap["context_rev"] == 2
+
+    snap, accepted, reason = store.apply_ea(
+        symbol="XAUUSD", timeframe="M15", incoming_rev=1, now=t0 + timedelta(seconds=DEBOUNCE_SECONDS - 0.5)
+    )
+    assert (accepted, reason) == (False, "debounce_echo")
+    assert snap["symbol"] == "EURUSD"
+
+    snap, accepted, reason = store.apply_ea(
+        symbol="XAUUSD", timeframe="M15", incoming_rev=1, now=t0 + timedelta(seconds=DEBOUNCE_SECONDS + 1)
+    )
+    assert (accepted, reason) == (True, "applied")
+    assert snap["symbol"] == "XAUUSD"
+    assert snap["context_rev"] == 3
+    assert snap["updated_by"] == "ea"
+
+    snap, accepted, reason = store.apply_ea(symbol="XAUUSD", timeframe="M15", incoming_rev=3, now=t0)
+    assert (accepted, reason) == (False, "unchanged")
+
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved == store.snapshot()
+
+    reloaded = ContextStore(
+        path,
+        initial_symbol="XAUUSD",
+        initial_timeframe="M15",
+        initial_broker_symbol="XAUUSD",
+        clock=lambda: t0,
+    )
+    assert reloaded.snapshot()["context_rev"] == 3
+
+
+def test_status_and_handshake_expose_context_and_syncing(client):
+    connect_ea(client, symbol="XAUUSD", timeframe="M15")
+    status = client.get("/api/v1/status").json()["context"]
+    assert status["symbol"] == "XAUUSD"
+    assert status["timeframe"] == "M15"
+    assert status["context_rev"] == 1
+    assert status["updated_by"] == "init"
+    assert status["syncing"] is False
+    assert status["ea_chart_symbol"] == "XAUUSD"
+    assert status["ea_chart_timeframe"] == "M15"
+
+    handshake = client.post("/api/v1/ea/handshake", json=make_handshake("XAUUSD", "M15")).json()
+    assert handshake["context"]["context_rev"] == 1
+    assert handshake["context"]["updated_by"] == "init"
+    assert handshake["context"]["syncing"] is False
+    assert handshake["context"]["sync_required"] is False
+
+    r = client.put("/api/v1/settings", json=_settings_payload(client, **{"symbol.timeframe": "H1"}))
+    assert r.status_code == 200, r.text
+    assert r.json()["context"]["syncing"] is True
+    handshake2 = client.post("/api/v1/ea/handshake", json=make_handshake("XAUUSD", "M15")).json()
+    assert handshake2["context"]["timeframe"] == "H1"
+    assert handshake2["context"]["context_rev"] == 2
+    assert handshake2["context"]["syncing"] is True
+    assert handshake2["context"]["sync_required"] is True
+
+
+def test_socket_server_context_push_and_report(tmp_path):
+    async def scenario() -> None:
+        received: list[dict] = []
+        commands = CommandStore(tmp_path / "db" / "c.sqlite")
+        bus = EventBus(clock=lambda: ANCHOR_UTC)
+        token = new_session_token()
+        server = EaSocketServer(
+            host="127.0.0.1",
+            port=0,
+            session_token=token,
+            commands=commands,
+            bus=bus,
+            clock=lambda: ANCHOR_UTC,
+            on_context=received.append,
+        )
+        assert await server.start() is True
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.status()["port"])
+        writer.write(
+            (json.dumps({"type": "auth", "session_token": token, "ea_id": "ea-1", "symbol": "XAUUSD", "timeframe": "M15"}) + "\n").encode()
+        )
+        await writer.drain()
+        welcome = json.loads((await asyncio.wait_for(reader.readline(), timeout=5)).decode())
+        assert welcome["type"] == "welcome"
+
+        server.push_context(
+            {"symbol": "EURUSD", "broker_symbol": "EURUSD", "timeframe": "H1", "context_rev": 4}
+        )
+        frame = json.loads((await asyncio.wait_for(reader.readline(), timeout=5)).decode())
+        assert frame == {
+            "type": "context",
+            "symbol": "EURUSD",
+            "broker_symbol": "EURUSD",
+            "timeframe": "H1",
+            "context_rev": 4,
+        }
+
+        writer.write(
+            (json.dumps({"type": "context", "symbol": "XAUUSD", "timeframe": "H1", "context_rev": 5}) + "\n").encode()
+        )
+        await writer.drain()
+        for _ in range(50):
+            if received:
+                break
+            await asyncio.sleep(0.05)
+        assert received and received[0]["symbol"] == "XAUUSD"
+        assert received[0]["context_rev"] == 5
+        assert not server.status()["recent_errors"]
+
+        writer.close()
+        await server.stop()
+        commands.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=15))

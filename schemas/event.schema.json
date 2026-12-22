@@ -17,7 +17,7 @@
         "engine.started", "engine.stopped", "bar.closed", "signal.published",
         "status.changed", "ea.connected", "ea.disconnected", "data.warning",
         "model.promoted", "drift.warning", "signal.ack", "signal.archive_failed",
-        "command.created", "command.delivered", "command.result", "ea.context", "error"
+        "command.created", "command.delivered", "command.result", "ea.context", "context.changed", "error"
       ]
     },
     "symbol": { "type": ["string", "null"], "pattern": "^[A-Z0-9][A-Z0-9._#-]{1,31}$" },

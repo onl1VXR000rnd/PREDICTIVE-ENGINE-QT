@@ -179,12 +179,17 @@ void PeSockDispatch(const string line)
       string cmdObj = PeJsonGetObject(line, "command");
       string cmdId = PeJsonGetString(cmdObj, "command_id", 0);
       string cmdType = PeJsonGetString(cmdObj, "type", 0);
-      PeExecuteControlCommand(cmdId, cmdType, true);
+      string paramsJson = PeJsonGetObject(cmdObj, "params");
+      PeExecuteControlCommand(cmdId, cmdType, true, paramsJson);
    }
    else if(type == "engine_status")
    {
       string engineObj = PeJsonGetObject(line, "engine");
       PeApplyEngineStatus(engineObj);
+   }
+   else if(type == "context")
+   {
+      PeApplyServerContext(line);
    }
    else if(type == "ping")
    {
