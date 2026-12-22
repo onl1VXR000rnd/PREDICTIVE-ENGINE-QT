@@ -19,20 +19,17 @@
 //+------------------------------------------------------------------+
 #property copyright "PREDICTIVE ENGINE"
 #property link      ""
-#property version   "1.00"
-#property description "PREDICTIVE ENGINE EA Connector v0 - signal display only, never trades."
+#property version   "1.10"
+#property description "PREDICTIVE ENGINE EA Connector v1.1 - signal display + control channel, never trades."
 #property strict
 
-#include "MQL5_resources/PES_Json.mqh"
-#include "MQL5_resources/PES_Http.mqh"
-#include "MQL5_resources/PES_Snapshot.mqh"
-#include "MQL5_resources/PES_Hud.mqh"
-
-//--- Input EA
+//--- Input EA (sebelum include: dipakai oleh PES_Socket.mqh)
 input string InpEngineUrl             = "http://127.0.0.1:8089"; // Base URL engine (daftarkan di WebRequest whitelist)
 input int    InpHeartbeatSeconds      = 5;                        // Interval heartbeat (detik)
 input int    InpPollSeconds           = 2;                        // Interval polling sinyal (detik)
 input int    InpSnapshotSeconds       = 60;                       // Interval snapshot berkala (detik)
+input bool   InpUseControlSocket      = true;                     // Kanal kontrol TCP native (127.0.0.1:8090)
+input int    InpControlSocketPort     = 8090;                     // Port kanal kontrol (sama dgn settings ea.socket_port)
 input bool   InpShowHud               = true;                     // Tampilkan HUD di chart
 input int    InpHudCorner             = 0;                        // Pojok HUD: 0=kiri-atas, 1=kiri-bawah, 2=kanan-atas, 3=kanan-bawah
 input bool   InpAlertOnSignal         = true;                     // Popup Alert() untuk sinyal BUY/SELL baru
@@ -40,9 +37,18 @@ input bool   InpPushNotification      = false;                    // SendNotific
 input bool   InpDrawArrows            = true;                     // Gambar panah untuk sinyal BUY/SELL
 input int    InpLogLevel              = 1;                        // Log level: 0=error, 1=info, 2=debug
 
+#include "MQL5_resources/PES_Json.mqh"
+#include "MQL5_resources/PES_Http.mqh"
+#include "MQL5_resources/PES_Snapshot.mqh"
+#include "MQL5_resources/PES_Socket.mqh"
+#include "MQL5_resources/PES_Hud.mqh"
+
 //--- State koneksi & sinyal terakhir
 bool     g_handshakeOk        = false;
 string   g_engineStatus       = "OFFLINE";
+string   g_engineHealth       = "";        // OK | DEGRADED | ERROR (dari blok engine)
+string   g_engineFeed         = "";        // mt5 | fixture
+string   g_engineReasons      = "";        // status_reasons digabung "; "
 string   g_lastError          = "";
 int      g_gmtOffsetMinutes   = 0;
 uint     g_tickHandshake      = 0;
@@ -173,6 +179,141 @@ void PeMarkOffline(const string reason)
 }
 
 //+------------------------------------------------------------------+
+//| Status engine (blok "engine" dari heartbeat/handshake/socket)    |
+//+------------------------------------------------------------------+
+void PeApplyEngineStatus(const string engineObj)
+{
+   if(StringLen(engineObj) == 0)
+      return;
+   string health = PeJsonGetString(engineObj, "status", 0);
+   if(StringLen(health) == 0)
+      return;
+   g_engineHealth = health;
+   g_engineFeed = PeJsonGetString(engineObj, "feed", 0);
+   g_engineReasons = PeJsonGetStringArray(engineObj, "status_reasons", 8);
+   string lastErr = PeJsonGetString(engineObj, "last_error", 0);
+   if(health == "OK")
+      g_engineStatus = "ONLINE";
+   else if(health == "DEGRADED")
+      g_engineStatus = "SYNCING";
+   else if(health == "ERROR")
+      g_engineStatus = "ERROR";
+   if(StringLen(lastErr) > 0 && health == "ERROR")
+      g_lastError = lastErr;
+}
+
+//+------------------------------------------------------------------+
+//| Perintah kontrol non-trading (allowlist engine)                  |
+//+------------------------------------------------------------------+
+void PeSendCommandResult(const string cmdId, const string cmdType, const string status, const string err)
+{
+   string body = "{";
+   body += "\"id\":" + PeJStr(cmdId);
+   body += ",\"type\":" + PeJStr(cmdType);
+   body += ",\"status\":" + PeJStr(status);
+   body += ",\"error\":" + (StringLen(err) > 0 ? PeJStr(err) : "null");
+   body += ",\"completed_utc\":" + PeJStr(PeIsoUtc(TimeGMT()));
+   body += "}";
+
+   //--- Utamakan kanal socket bila tersambung; selain itu polling HTTP.
+   if(g_sockHandle != INVALID_HANDLE && PeSockSendLine(body))
+      return;
+   string resp = "";
+   int lerr = 0;
+   int code = PeHttpPost(PeEngineUrl("/api/v1/ea/commands/" + cmdId + "/result"), body, resp, lerr, 2000);
+   if(code != 200)
+      PeLog(1, "command result failed (" + IntegerToString(cmdId == "" ? 0 : 1) + "): " + PeHttpErrorText(code, lerr));
+}
+
+bool PeCmdSyncContext(string &err)
+{
+   //--- Sinkron ulang konteks: handshake + snapshot dengan chart aktif sekarang.
+   if(!PeSendHandshake())
+   {
+      err = "handshake failed: " + g_lastError;
+      return false;
+   }
+   PeFetchConfig();
+   PeSendSnapshot();
+   return true;
+}
+
+bool PeCmdRecompute(string &err)
+{
+   string resp = "";
+   int lerr = 0;
+   int code = PeHttpPost(PeEngineUrl("/api/v1/engine/recompute"), "", resp, lerr, 5000);
+   if(code == 200)
+      return true;
+   if(code == 409)
+      err = "context mismatch (409)";
+   else
+      err = PeHttpErrorText(code, lerr);
+   return false;
+}
+
+void PeExecuteControlCommand(const string cmdId, const string cmdType, const bool viaSocket)
+{
+   if(StringLen(cmdId) == 0 || StringLen(cmdType) == 0)
+      return;
+
+   //--- Idempotensi: perintah yang sudah dieksekusi tidak diulang.
+   string gvKey = "PE_CMD_DONE_" + cmdId;
+   if(GlobalVariableCheck(gvKey))
+   {
+      PeLog(2, "command " + cmdType + " replay ignored (idempotent)");
+      PeSendCommandResult(cmdId, cmdType, "done", "");
+      return;
+   }
+
+   string err = "";
+   bool ok = false;
+   if(cmdType == "ping")
+      ok = true;
+   else if(cmdType == "sync_context")
+      ok = PeCmdSyncContext(err);
+   else if(cmdType == "recompute")
+      ok = PeCmdRecompute(err);
+   else
+      err = "unknown command type: " + cmdType;
+
+   if(ok)
+   {
+      GlobalVariableSet(gvKey, 1.0);
+      PeLog(1, "command " + cmdType + " done via " + (viaSocket ? "socket" : "http"));
+      PeSendCommandResult(cmdId, cmdType, "done", "");
+   }
+   else
+   {
+      PeLog(0, "command " + cmdType + " failed: " + err);
+      PeSendCommandResult(cmdId, cmdType, "failed", err);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Fallback polling perintah kontrol lewat HTTP                     |
+//+------------------------------------------------------------------+
+void PePollCommands()
+{
+   if(g_sockHandle != INVALID_HANDLE)
+      return; // kanal socket aktif; polling tidak perlu
+   string body = "{\"ea_id\":" + PeJStr("mt5-" + IntegerToString((int)AccountInfoInteger(ACCOUNT_LOGIN))) + "}";
+   string resp = "";
+   int lerr = 0;
+   int code = PeHttpPost(PeEngineUrl("/api/v1/ea/commands/next"), body, resp, lerr, 2000);
+   if(code == 204)
+      return; // antrean kosong
+   if(code == 200)
+   {
+      string cmdObj = PeJsonGetObject(resp, "command");
+      PeExecuteControlCommand(PeJsonGetString(cmdObj, "command_id", 0), PeJsonGetString(cmdObj, "type", 0), false);
+      return;
+   }
+   if(code > 0)
+      PeLog(2, "commands/next HTTP " + IntegerToString(code));
+}
+
+//+------------------------------------------------------------------+
 //| Handshake + config indikator                                     |
 //+------------------------------------------------------------------+
 bool PeSendHandshake()
@@ -205,6 +346,12 @@ bool PeSendHandshake()
       g_handshakeOk = true;
       g_engineStatus = "ONLINE";
       g_lastError = "";
+      PeApplyEngineStatus(PeJsonGetObject(resp, "engine"));
+      string sockObj = PeJsonGetObject(resp, "socket");
+      if(StringLen(sockObj) > 0 && PeJsonGetString(sockObj, "enabled", 0) == "true")
+         PeSockSetToken(PeJsonGetString(sockObj, "session_token", 0));
+      else
+         PeSockSetToken(""); // kanal kontrol socket dimatikan di engine -> pakai HTTP polling
       return true;
    }
    g_lastError = PeHttpErrorText(code, lerr);
@@ -260,7 +407,9 @@ void PeSendHeartbeat()
    int code = PeHttpPost(PeEngineUrl("/api/v1/ea/heartbeat"), body, resp, lerr, 2000);
    if(code == 200)
    {
-      g_engineStatus = "ONLINE";
+      PeApplyEngineStatus(PeJsonGetObject(resp, "engine"));
+      if(StringLen(g_engineHealth) == 0)
+         g_engineStatus = "ONLINE"; // engine lama tanpa blok status
       g_lastError = "";
       if(PeJsonGetString(resp, "request_snapshot", 0) == "true")
          PeSendSnapshot();
@@ -471,10 +620,12 @@ void PeUpdateHud()
    ArrayResize(colors, 0);
 
    string statusLine = "ENGINE  : " + g_engineStatus + "  " + InpEngineUrl;
+   if(StringLen(g_engineHealth) > 0)
+      statusLine += "  [" + g_engineHealth + (StringLen(g_engineFeed) > 0 ? " feed=" + g_engineFeed : "") + "]";
    color statusColor = clrSilver;
    if(g_engineStatus == "ONLINE")
       statusColor = clrLime;
-   else if(g_engineStatus == "MISMATCH" || g_engineStatus == "TF UNSUPPORTED")
+   else if(g_engineStatus == "SYNCING" || g_engineStatus == "MISMATCH" || g_engineStatus == "TF UNSUPPORTED")
       statusColor = clrOrange;
    else
       statusColor = clrTomato;
@@ -534,6 +685,14 @@ void PeUpdateHud()
       ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
       lines[n] = "REASON  : " + PeClip(g_sigReasons, 74); colors[n] = clrSilver; n++;
    }
+   ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+   lines[n] = "CONTROL : " + (PeSockEnabled() ? (g_sockHandle != INVALID_HANDLE ? "socket 127.0.0.1:" + IntegerToString(InpControlSocketPort) : "http polling (socket connecting)") : "http polling (socket off)");
+   colors[n] = clrSilver; n++;
+   if(StringLen(g_engineReasons) > 0)
+   {
+      ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+      lines[n] = "HEALTH  : " + PeClip(g_engineReasons, 74); colors[n] = clrOrange; n++;
+   }
    if(StringLen(g_sigStatusReasons) > 0)
    {
       ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
@@ -558,6 +717,9 @@ int OnInit()
    g_gmtOffsetMinutes = PeGmtOffsetMinutes();
    g_lastBarTime = iTime(_Symbol, (ENUM_TIMEFRAMES)_Period, 0);
    g_engineStatus = "OFFLINE";
+   g_engineHealth = "";
+   g_engineFeed = "";
+   g_engineReasons = "";
    g_lastError = "";
 
    uint nowTick = GetTickCount();
@@ -590,6 +752,7 @@ int OnInit()
 void OnDeinit(const int reason)
 {
    EventKillTimer();
+   PeSockClose("EA deinit");
    PeReleaseIndicators();
    PeHudDelete();
    PeDeleteSignalArrows();
@@ -639,7 +802,9 @@ void OnTimer()
       {
          g_tickPoll = nowTick;
          PePollSignal();
+         PePollCommands(); // fallback HTTP utk perintah kontrol (tidak jalan saat socket aktif)
       }
+      PeSockPoll(); // kanal kontrol TCP (non-blocking; reconnect otomatis tiap 5 dtk)
       int snapMs = (InpSnapshotSeconds < 10 ? 10 : InpSnapshotSeconds) * 1000;
       if(g_handshakeOk && (uint)(nowTick - g_tickSnapshot) >= (uint)snapMs)
       {

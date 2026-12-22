@@ -54,6 +54,10 @@ ea:
   timeout_seconds: 15        # tanpa heartbeat/snapshot > ini -> EA offline
   snapshot_interval_seconds: 60
   request_snapshot: false    # transient: minta EA kirim snapshot segera
+  socket_enabled: true       # kanal kontrol TCP native (JSON-lines), fallback HTTP tetap jalan
+  socket_host: "127.0.0.1"   # lock: hanya loopback
+  socket_port: 8090          # port kanal kontrol
+  command_ttl_seconds: 15    # perintah kontrol pending lebih lama -> expired
 
 market_data:
   calendar_mt5:

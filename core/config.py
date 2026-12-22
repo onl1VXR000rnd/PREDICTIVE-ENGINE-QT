@@ -174,6 +174,10 @@ class EaSettings(BaseModel):
     timeout_seconds: int = Field(default=15, ge=3, le=300)
     snapshot_interval_seconds: int = Field(default=60, ge=10, le=3600)
     request_snapshot: bool = False
+    socket_enabled: bool = True
+    socket_host: Literal["127.0.0.1"] = "127.0.0.1"
+    socket_port: int = Field(default=8090, ge=1024, le=65535)
+    command_ttl_seconds: int = Field(default=15, ge=5, le=600)
 
     @field_validator("timeout_seconds")
     @classmethod

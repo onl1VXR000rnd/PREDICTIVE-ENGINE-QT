@@ -7,7 +7,7 @@
 #property copyright "PREDICTIVE ENGINE"
 #property strict
 
-#define PE_EA_VERSION "1.0.0"
+#define PE_EA_VERSION "1.1.0"
 #define PE_SCHEMA_VERSION "1.0.0"
 
 struct PeIndicatorSpec

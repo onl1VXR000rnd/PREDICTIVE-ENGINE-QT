@@ -20,9 +20,11 @@ if __package__ in (None, ""):
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -30,9 +32,11 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from core import ENGINE_NAME, ENGINE_VERSION, PHASE, SCHEMA_VERSION
 from core.bar_store import BarStore
 from core.broker_profile import BrokerProfileError, BrokerProfileStore
+from core.commands import COMMAND_TYPES, CommandError, CommandStore
 from core.config import REPO_ROOT, ConfigError, ConfigStore, SettingsValidationError
 from core.contracts import ContractError, format_utc, validate_document
 from core.data_feed import DataFeed, FixtureFeed
+from core.ea_socket import EaSocketServer, new_session_token
 from core.models import REGISTRY_SCHEMA_VERSION, ModelRegistry
 from core.signal_engine import EaSession, EventBus, SignalEngine, utc_now
 from core.storage import Storage
@@ -174,6 +178,41 @@ def create_app(
         redoc_url=None,
         openapi_url="/api/openapi.json",
     )
+
+    commands = CommandStore(resolved_data_dir / "db" / "commands.sqlite")
+    socket_token = new_session_token()
+    ea_socket = EaSocketServer(
+        host=settings.ea.socket_host,
+        port=settings.ea.socket_port,
+        session_token=socket_token,
+        commands=commands,
+        bus=bus,
+        clock=clock,
+    )
+
+    @asynccontextmanager
+    async def _lifespan(app: FastAPI):
+        if store.settings.ea.socket_enabled:
+            if await ea_socket.start():
+                bus.publish(
+                    "INFO",
+                    "engine.started",
+                    f"Control socket listening on {settings.ea.socket_host}:{settings.ea.socket_port}.",
+                )
+            else:
+                bus.publish(
+                    "WARN",
+                    "data.warning",
+                    f"Control socket could not bind {settings.ea.socket_host}:{settings.ea.socket_port}; "
+                    "EA control falls back to HTTP polling.",
+                )
+        try:
+            yield
+        finally:
+            await ea_socket.stop()
+            commands.close()
+
+    app.router.lifespan_context = _lifespan
     app.state.store = store
     app.state.feed = feed
     app.state.storage = storage
@@ -182,6 +221,9 @@ def create_app(
     app.state.bus = bus
     app.state.ea = ea
     app.state.engine = engine
+    app.state.commands = commands
+    app.state.ea_socket = ea_socket
+    app.state.socket_session_token = socket_token
     app.state.evaluation = engine.evaluation
     app.state.clock = clock
     app.state.shutdown_callback = shutdown_callback
@@ -192,6 +234,39 @@ def create_app(
 
     def uptime_seconds() -> float:
         return round(time.monotonic() - app.state.started_monotonic, 3)
+
+    def engine_status_block() -> dict[str, Any]:
+        """Status jujur engine untuk EA/WebUI: OK | DEGRADED | ERROR."""
+
+        now_dt = clock()
+        reasons: list[str] = []
+        cycle_event_types = ("bar.closed", "signal.published", "status.changed")
+        last_cycle_utc: str | None = None
+        for event in reversed(bus.history(limit=300)):
+            if event.get("type") in cycle_event_types:
+                last_cycle_utc = event.get("ts")
+                break
+        errors = bus.history(limit=100, level="ERROR")
+        last_error_event = errors[-1] if errors else None
+        if not engine.is_running:
+            reasons.append("ENGINE_STOPPED")
+        if getattr(feed, "name", "fixture") != "mt5":
+            reasons.append("FEED_NOT_MT5")
+        status = "OK"
+        last_error = None
+        if last_error_event is not None and (last_cycle_utc is None or str(last_error_event.get("ts")) >= last_cycle_utc):
+            status = "ERROR"
+            last_error = last_error_event.get("message")
+        elif reasons:
+            status = "DEGRADED"
+        return {
+            "status": status,
+            "status_reasons": reasons,
+            "feed": getattr(feed, "name", "fixture"),
+            "last_cycle_utc": last_cycle_utc,
+            "last_error": last_error,
+            "commands": commands.counts(),
+        }
 
     # ------------------------------------------------------------ error handlers
     @app.exception_handler(ApiError)
@@ -234,6 +309,10 @@ def create_app(
     @app.exception_handler(ConfigError)
     async def _config_error_handler(_request: Request, exc: ConfigError) -> JSONResponse:
         return error_response(500, "CONFIG_ERROR", str(exc))
+
+    @app.exception_handler(CommandError)
+    async def _command_error_handler(_request: Request, exc: CommandError) -> JSONResponse:
+        return error_response(exc.status_code, exc.code, exc.message, exc.fields)
 
     @app.exception_handler(Exception)
     async def _unhandled_error_handler(_request: Request, exc: Exception) -> JSONResponse:
@@ -357,7 +436,9 @@ def create_app(
                 "NO_SIGNAL",
                 f"No signal has been computed yet for {active_symbol}/{active_timeframe}.",
             )
-        return JSONResponse(content=last_signal)
+        content = dict(last_signal)
+        content["engine"] = engine_status_block()
+        return JSONResponse(content=content)
 
     @app.get("/api/v1/signals", tags=["signal"])
     def list_signals(
@@ -626,11 +707,34 @@ def create_app(
     def ea_handshake(payload: EaHandshakeRequest) -> dict[str, Any]:
         body = payload.model_dump(exclude_none=True)
         result = ea.handshake(body, now=clock())
+        current = store.settings
+        active_broker_symbol = f"{current.symbol.symbol}{current.symbol.broker_suffix}"
+        requested_symbol = str(body.get("symbol") or "")
+        requested_timeframe = str(body.get("timeframe") or "")
+        socket_enabled = current.ea.socket_enabled
         return {
             "accepted": True,
             "engine_version": ENGINE_VERSION,
             "schema_version": SCHEMA_VERSION,
             **result,
+            "context": {
+                "symbol": current.symbol.symbol,
+                "broker_symbol": active_broker_symbol,
+                "timeframe": current.symbol.timeframe,
+                "requested_symbol": requested_symbol,
+                "requested_timeframe": requested_timeframe,
+                "symbol_match": requested_symbol in (current.symbol.symbol, active_broker_symbol),
+                "timeframe_match": requested_timeframe == current.symbol.timeframe,
+                "sync_required": requested_timeframe != current.symbol.timeframe
+                or requested_symbol not in (current.symbol.symbol, active_broker_symbol),
+            },
+            "engine": engine_status_block(),
+            "socket": {
+                "enabled": socket_enabled,
+                "host": current.ea.socket_host,
+                "port": current.ea.socket_port,
+                "session_token": socket_token if socket_enabled else None,
+            },
         }
 
     @app.post("/api/v1/ea/heartbeat", tags=["ea"])
@@ -641,6 +745,7 @@ def create_app(
             "online": result["online"],
             "server_utc": format_utc(clock()),
             "request_snapshot": store.settings.ea.request_snapshot,
+            "engine": engine_status_block(),
         }
 
     @app.post("/api/v1/ea/snapshot", tags=["ea"])
@@ -678,6 +783,106 @@ def create_app(
             "indicators": indicators.indicators,
             "heartbeat_seconds": current.ea.heartbeat_seconds,
             "snapshot_interval_seconds": current.ea.snapshot_interval_seconds,
+            "socket_enabled": current.ea.socket_enabled,
+            "socket_port": current.ea.socket_port,
+        }
+
+    # ----------------------------------------------------- control commands (non-trading)
+    @app.post("/api/v1/ea/commands", tags=["ea"])
+    def create_command(request: Request, payload: dict[str, Any]) -> JSONResponse:
+        now = clock()
+        idempotency_key = request.headers.get("Idempotency-Key")
+        if not idempotency_key:
+            raise ApiError(422, "VALIDATION_ERROR", "Idempotency-Key header is required.", {"Idempotency-Key": "required"})
+        if not isinstance(payload, dict):
+            raise ApiError(422, "VALIDATION_ERROR", "Request body must be a JSON object.")
+        command_type = payload.get("type")
+        params = payload.get("params") or {}
+        doc, created = commands.create(
+            command_type=command_type,  # type: ignore[arg-type]
+            params=params,
+            idempotency_key=idempotency_key,
+            now=now,
+            ttl_seconds=store.settings.ea.command_ttl_seconds,
+        )
+        if created:
+            bus.publish(
+                "INFO",
+                "command.created",
+                f"Control command {doc['command_id']} ({doc['type']}) created.",
+                data={"command_id": doc["command_id"], "type": doc["type"]},
+            )
+            if ea_socket.has_clients():
+                ea_socket.push_command(doc)
+                doc = commands.mark_delivered(doc["command_id"], now=now)
+                bus.publish(
+                    "INFO",
+                    "command.delivered",
+                    f"Command {doc['command_id']} ({doc['type']}) delivered via control socket.",
+                    data={"command_id": doc["command_id"], "type": doc["type"], "channel": "socket"},
+                )
+            return JSONResponse(status_code=202, content=doc)
+        return JSONResponse(status_code=200, content=doc)
+
+    @app.post("/api/v1/ea/commands/next", tags=["ea"])
+    def next_command(payload: dict[str, Any] | None = None) -> JSONResponse:
+        body = payload if isinstance(payload, dict) else {}
+        doc = commands.next_pending(now=clock(), ea_id=body.get("ea_id"))
+        if doc is None:
+            return Response(status_code=204)
+        bus.publish(
+            "INFO",
+            "command.delivered",
+            f"Command {doc['command_id']} ({doc['type']}) delivered via HTTP polling.",
+            data={"command_id": doc["command_id"], "type": doc["type"], "channel": "http"},
+        )
+        return JSONResponse(content={"command": doc, "server_utc": format_utc(clock())})
+
+    @app.post("/api/v1/ea/commands/{command_id}/result", tags=["ea"])
+    def command_result(command_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ApiError(422, "VALIDATION_ERROR", "Request body must be a JSON object.")
+        doc = commands.record_result(
+            command_id,
+            status=payload.get("status"),
+            error=payload.get("error"),
+            result=payload.get("result") if isinstance(payload.get("result"), dict) else None,
+            now=clock(),
+        )
+        bus.publish(
+            "INFO" if doc["status"] == "done" else "WARN",
+            "command.result",
+            f"Command {doc['command_id']} ({doc['type']}) finished: {doc['status']}"
+            + (f" — {doc['error']}" if doc["error"] else ""),
+            data={
+                "command_id": doc["command_id"],
+                "type": doc["type"],
+                "status": doc["status"],
+                "error": doc["error"],
+            },
+        )
+        return doc
+
+    @app.get("/api/v1/ea/commands", tags=["ea"])
+    def list_commands(
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        status: str | None = Query(default=None, max_length=16),
+    ) -> dict[str, Any]:
+        docs = commands.list(limit=limit, offset=offset, status=status, now=clock())
+        return {"count": len(docs), "total": commands.counts(), "commands": docs}
+
+    @app.get("/api/v1/ea/commands/{command_id}", tags=["ea"])
+    def command_detail(command_id: str) -> dict[str, Any]:
+        return commands.get(command_id)
+
+    @app.get("/api/v1/control/status", tags=["ea"])
+    def control_status() -> dict[str, Any]:
+        return {
+            "allowed_types": list(COMMAND_TYPES),
+            "commands": commands.counts(),
+            "socket": ea_socket.status(),
+            "engine": engine_status_block(),
         }
 
     # -------------------------------------------------------------------- WebUI
