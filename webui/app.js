@@ -557,6 +557,12 @@
     else setTimeout(apply, 0);
   }
 
+  function presetModelLabel(preset) {
+    const p = preset || {};
+    if (!p.model_id || p.model_id === 'stub_rule') return 'fallback: belum ada laporan validated';
+    return p.model_id + '@' + (p.model_version || '-');
+  }
+
   function renderDecision() {
     const el = $('ov-decision');
     if (!el) return;
@@ -598,13 +604,19 @@
 
     const preset = sig.preset || {};
     let html = '';
-    html += '<div class="gauge-label">ACTION LABEL</div>';
+    if (sig.provisional) {
+      html += banner('warn', (sig.provisional_label || 'PROVISIONAL — belum tervalidasi') +
+        ': baseline direction shown without a VALIDATED walk-forward report; probability and EV are reported as-is.');
+    }
+    html += '<div class="gauge-label">ACTION LABEL' + (sig.provisional ? ' — ' + escapeHtml(sig.provisional_label || 'PROVISIONAL — belum tervalidasi') : '') + '</div>';
     html += '<div class="gauge-action ' + actCls + '">' + escapeHtml(sig.action_label) + '</div>';
     html += '<div class="gauge-sub">' +
       badge('GATE ' + sig.gate, GATE_CLASS[sig.gate]) +
       badge('DIR ' + sig.direction, DIR_CLASS[sig.direction]) +
       badge('TREND ' + sig.trend_regime, TREND_CLASS[sig.trend_regime]) +
-      badge('STATUS ' + sig.status, STATUS_CLASS[sig.status]) + '</div>';
+      badge('VERDICT ' + (sig.verdict || 'N/A'), sig.verdict === 'VALIDATED' ? 'ok' : (sig.verdict === 'REJECTED' ? 'error' : 'warn')) +
+      badge('STATUS ' + sig.status, STATUS_CLASS[sig.status]) +
+      (sig.provisional ? badge(sig.provisional_label || 'PROVISIONAL — belum tervalidasi', 'warn') : '') + '</div>';
     const sigBlockers = Array.isArray(sig.blockers) ? sig.blockers : [];
     if (sigBlockers.length) {
       html += '<ul class="status-reasons">' + sigBlockers.map((b) =>
@@ -623,7 +635,9 @@
       ['EV net', evNet],
       ['P(TP before SL)', sig.p_tp_before_sl === null || sig.p_tp_before_sl === undefined ? 'n/a' : fmtPct(sig.p_tp_before_sl)],
       ['Expected move', expMove],
-      ['Model', (preset.model_id || '-') + '@' + (preset.model_version || '-') + ' / ' + (preset.template_id || '-') + '@' + (preset.template_version || '-')],
+      ['Verdict', (sig.verdict || 'N/A') + (sig.provisional ? ' — ' + (sig.provisional_label || 'PROVISIONAL — belum tervalidasi') : '')],
+      ['Signal policy', sig.signal_policy || 'validated_only'],
+      ['Model', presetModelLabel(preset) + ' / ' + (preset.template_id || '-') + '@' + (preset.template_version || '-')],
       ['Bar close', sig.as_of_bar_close_utc || '-'],
       ['Expires', sig.expires_at_utc || '-'],
       ['Generated', sig.generated_utc || '-'],
@@ -1091,6 +1105,15 @@
     }
     if (state.detailTab === 'reasons') {
       let html = '';
+      if (sig.provisional) {
+        html += banner('warn', (sig.provisional_label || 'PROVISIONAL — belum tervalidasi') +
+          ': baseline direction shown without a VALIDATED walk-forward report; probability and EV are reported as-is.');
+      }
+      html += '<p class="block-title">Verdict</p>' + kvRows([
+        ['verdict', sig.verdict || 'N/A'],
+        ['signal_policy', sig.signal_policy || 'validated_only'],
+        ['provisional', sig.provisional ? (sig.provisional_label || 'PROVISIONAL — belum tervalidasi') : 'no'],
+      ]);
       if (sig.status !== 'OK' && Array.isArray(sig.status_reasons) && sig.status_reasons.length) {
         html += '<p class="block-title">Status reasons</p><ul class="status-reasons">' +
           sig.status_reasons.map((r) => '<li>' + escapeHtml(r) + '</li>').join('') + '</ul>';
@@ -1143,6 +1166,9 @@
       ['action_label', sig.action_label],
       ['action', sig.action],
       ['gate', sig.gate],
+      ['verdict', sig.verdict || 'N/A'],
+      ['signal_policy', sig.signal_policy || 'validated_only'],
+      ['provisional', sig.provisional ? (sig.provisional_label || 'PROVISIONAL — belum tervalidasi') : 'no'],
       ['blockers', Array.isArray(sig.blockers) && sig.blockers.length
         ? sig.blockers.map((b) => b.code).join(', ')
         : 'none'],
@@ -1152,7 +1178,7 @@
       ['probability source', ((sig.diagnostics || {}).probability || {}).source || 'n/a'],
       ['confidence', fmtPct(sig.confidence)],
       ['horizon', sig.horizon_bars + ' bars (' + sig.horizon_minutes + ' min)'],
-      ['preset', (preset.template_id || '-') + '@' + (preset.template_version || '-') + ' / ' + (preset.model_id || '-') + '@' + (preset.model_version || '-')],
+      ['preset', (preset.template_id || '-') + '@' + (preset.template_version || '-') + ' / ' + presetModelLabel(preset)],
       ['bar open UTC', sig.as_of_bar_open_utc],
       ['bar close UTC', sig.as_of_bar_close_utc],
       ['broker time', sig.broker_time],
@@ -1218,6 +1244,12 @@
     'general.log_level': ['DEBUG', 'INFO', 'WARNING', 'ERROR'],
     'logging.level': ['DEBUG', 'INFO', 'WARNING', 'ERROR'],
     'symbol.timeframe': ['M5', 'M15', 'M30', 'H1', 'H4', 'D1'],
+    'strategy.signal_policy': ['validated_only', 'directional_provisional'],
+  };
+  const SETTING_HINTS = {
+    'strategy.signal_policy': 'validated_only = BUY/SELL only from a VALIDATED walk-forward report (default). ' +
+      'directional_provisional = baseline direction may be emitted as BUY/SELL labelled ' +
+      '"PROVISIONAL — belum tervalidasi", with probability & EV reported as-is.',
   };
   const SETTING_LOCKED_PATHS = ['general.host', 'general.port', 'schema_version'];
   const SETTING_SECRET_PATHS = ['market_data.alpha_vantage.api_key_obfuscated'];
@@ -1275,7 +1307,8 @@
     const locked = SETTING_LOCKED_PATHS.indexOf(path) >= 0;
     const secret = SETTING_SECRET_PATHS.indexOf(path) >= 0;
     const nullable = SETTING_NULLABLE_PATHS.indexOf(path) >= 0;
-    const attrs = ' id="' + id + '" data-setting-path="' + escapeHtml(path) + '"';
+    const attrs = ' id="' + id + '" data-setting-path="' + escapeHtml(path) + '"' +
+      (SETTING_HINTS[path] ? ' aria-describedby="' + id + '-hint"' : '');
     const dis = locked ? ' disabled' : '';
     if (secret) {
       return '<input class="input"' + attrs + ' type="text" value="' +
@@ -1323,6 +1356,9 @@
     return '<div class="form-row setting-row' + (dirty ? ' dirty' : '') + (err ? ' has-error' : '') + '">' +
       '<label for="' + id + '">' + escapeHtml(path) + tag + '</label>' +
       settingInputHtml(path, value) +
+      (SETTING_HINTS[path]
+        ? '<span class="settings-hint" id="' + id + '-hint">' + escapeHtml(SETTING_HINTS[path]) + '</span>'
+        : '') +
       '<span class="field-error">' + escapeHtml(err) + '</span></div>';
   }
 

@@ -66,6 +66,11 @@ string   g_sigAction          = "";
 string   g_sigGate            = "";
 string   g_sigDir             = "";
 string   g_sigStatus          = "";
+string   g_sigVerdict         = "";
+string   g_sigPolicy          = "";
+string   g_sigProvisionalLbl  = "";
+string   g_sigBlockers        = "";
+string   g_sigModelLabel      = "";
 string   g_sigReasons         = "";
 string   g_sigStatusReasons   = "";
 string   g_sigExpires         = "";
@@ -662,11 +667,32 @@ void PeHandleNewSignal()
                  PeTfToString((ENUM_TIMEFRAMES)_Period) + " | gate " + g_sigGate +
                  " | p_up " + DoubleToString(g_sigPUp, 2) + " p_dn " + DoubleToString(g_sigPDn, 2) +
                  " | status " + g_sigStatus;
+   if(StringLen(g_sigProvisionalLbl) > 0)
+      text += " | " + g_sigProvisionalLbl;
    PeLog(1, text);
    if(InpAlertOnSignal)
       Alert(text);
    if(InpPushNotification)
       SendNotification(text);
+}
+
+string PeBlockersToText(const string arrayText)
+{
+   string items[];
+   int count = PeJsonSplitObjectArray(arrayText, items);
+   string out = "";
+   for(int i = 0; i < count && i < 3; i++)
+   {
+      string bcode = PeJsonGetString(items[i], "code", 0);
+      string bmsg = PeJsonGetString(items[i], "message", 0);
+      string piece = (StringLen(bcode) > 0 ? bcode : "-");
+      if(StringLen(bmsg) > 0)
+         piece += ": " + bmsg;
+      if(StringLen(out) > 0)
+         out += " | ";
+      out += piece;
+   }
+   return out;
 }
 
 void PePollSignal()
@@ -690,6 +716,17 @@ void PePollSignal()
       g_sigGate = PeJsonGetString(resp, "gate", 0);
       g_sigDir = PeJsonGetString(resp, "direction", 0);
       g_sigStatus = PeJsonGetString(resp, "status", 0);
+      g_sigVerdict = PeJsonGetString(resp, "verdict", 0);
+      g_sigPolicy = PeJsonGetString(resp, "signal_policy", 0);
+      g_sigProvisionalLbl = PeJsonGetString(resp, "provisional_label", 0);
+      g_sigBlockers = PeBlockersToText(PeJsonGetArray(resp, "blockers"));
+      string presetObj = PeJsonGetObject(resp, "preset");
+      string modelId = PeJsonGetString(presetObj, "model_id", 0);
+      string modelVer = PeJsonGetString(presetObj, "model_version", 0);
+      if(StringLen(modelId) == 0 || modelId == "stub_rule")
+         g_sigModelLabel = "fallback: belum ada laporan validated";
+      else
+         g_sigModelLabel = modelId + "@" + modelVer;
       g_sigExpires = PeJsonGetString(resp, "expires_at_utc", 0);
       g_sigReasons = PeJsonGetStringArray(resp, "reasons", 2);
       g_sigStatusReasons = PeJsonGetStringArray(resp, "status_reasons", 2);
@@ -763,6 +800,10 @@ void PePollSignal()
       g_sigGate = "-";
       g_sigDir = "-";
       g_sigStatus = "-";
+      g_sigVerdict = "";
+      g_sigPolicy = "";
+      g_sigProvisionalLbl = "";
+      g_sigBlockers = "";
       g_sigReasons = "Waiting for the next bar close or Recompute in the WebUI.";
       g_sigStatusReasons = "";
       g_sigExpires = "";
@@ -811,7 +852,8 @@ void PeUpdateHud()
 
    string actionLine = "SIGNAL  : " + (StringLen(g_sigAction) > 0 ? g_sigAction : "-") +
                        "   GATE " + (StringLen(g_sigGate) > 0 ? g_sigGate : "-") +
-                       "   DIR " + (StringLen(g_sigDir) > 0 ? g_sigDir : "-");
+                       "   DIR " + (StringLen(g_sigDir) > 0 ? g_sigDir : "-") +
+                       (StringLen(g_sigProvisionalLbl) > 0 ? "  [" + g_sigProvisionalLbl + "]" : "");
    color actionColor = clrSilver;
    if(g_sigAction == "BUY")
       actionColor = clrLime;
@@ -831,6 +873,28 @@ void PeUpdateHud()
    colors[n] = clrSilver; n++;
    ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
    lines[n] = actionLine; colors[n] = actionColor; n++;
+   if(StringLen(g_sigProvisionalLbl) > 0)
+   {
+      ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+      lines[n] = "LABEL   : " + PeClip(g_sigProvisionalLbl, 74); colors[n] = clrOrange; n++;
+   }
+   if(StringLen(g_sigVerdict) > 0 || StringLen(g_sigPolicy) > 0)
+   {
+      ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+      lines[n] = "VERDICT : " + (StringLen(g_sigVerdict) > 0 ? g_sigVerdict : "-") +
+                 "   POLICY " + (StringLen(g_sigPolicy) > 0 ? g_sigPolicy : "-");
+      colors[n] = clrSilver; n++;
+   }
+   if(StringLen(g_sigModelLabel) > 0)
+   {
+      ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+      lines[n] = "MODEL   : " + PeClip(g_sigModelLabel, 74); colors[n] = clrSilver; n++;
+   }
+   if(StringLen(g_sigBlockers) > 0)
+   {
+      ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
+      lines[n] = "BLOCKER : " + PeClip(g_sigBlockers, 74); colors[n] = clrOrange; n++;
+   }
    ArrayResize(lines, n + 1); ArrayResize(colors, n + 1);
    lines[n] = "PROB    : UP " + DoubleToString(g_sigPUp, 2) + "  DOWN " + DoubleToString(g_sigPDn, 2) +
               "  CONF " + DoubleToString(g_sigConf * 100.0, 1) + "%  STATUS " + (StringLen(g_sigStatus) > 0 ? g_sigStatus : "-");

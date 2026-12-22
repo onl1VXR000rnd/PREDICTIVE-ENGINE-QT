@@ -122,6 +122,7 @@ class StrategySettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     template: str = Field(default="vol_regime_only", pattern=r"^[a-z0-9_]{2,32}$")
+    signal_policy: Literal["validated_only", "directional_provisional"] = "validated_only"
 
 
 class DecisionSettings(BaseModel):

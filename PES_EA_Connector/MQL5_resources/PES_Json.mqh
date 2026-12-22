@@ -286,6 +286,54 @@ string PeJsonGetObject(const string json, const string key)
    return "";
 }
 
+//--- Ambil array JSON mentah (termasuk kurung siku) untuk field bernama key.
+string PeJsonGetArray(const string json, const string key)
+{
+   int p = PeFindKey(json, key, 0);
+   if(p < 0)
+      return "";
+   int total = StringLen(json);
+   while(p < total)
+   {
+      ushort c = StringGetCharacter(json, p);
+      if(c == ' ' || c == '\t' || c == '\r' || c == '\n')
+         p++;
+      else
+         break;
+   }
+   if(p >= total || StringGetCharacter(json, p) != '[')
+      return "";
+   int depth = 0;
+   int start = p;
+   bool inStr = false;
+   while(p < total)
+   {
+      ushort c = StringGetCharacter(json, p);
+      if(inStr)
+      {
+         if(c == '\\')
+            p++;
+         else if(c == '"')
+            inStr = false;
+      }
+      else
+      {
+         if(c == '"')
+            inStr = true;
+         else if(c == '[')
+            depth++;
+         else if(c == ']')
+         {
+            depth--;
+            if(depth == 0)
+               return StringSubstr(json, start, p - start + 1);
+         }
+      }
+      p++;
+   }
+   return "";
+}
+
 //--- Pecah array of objects menjadi potongan "{...}" (top-level).
 int PeJsonSplitObjectArray(const string arrayText, string &items[])
 {

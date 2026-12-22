@@ -63,6 +63,10 @@
     "action": { "enum": ["BUY", "SELL", "HOLD"] },
     "action_label": { "enum": ["BUY", "SELL", "HOLD", "WAIT_THROTTLE", "MARKET_CLOSED", "INSUFFICIENT_DATA"] },
     "gate": { "enum": ["LONG", "SHORT", "WAIT"] },
+    "verdict": { "type": "string", "minLength": 1 },
+    "signal_policy": { "enum": ["validated_only", "directional_provisional"] },
+    "provisional": { "type": "boolean" },
+    "provisional_label": { "type": ["string", "null"], "minLength": 1 },
     "blockers": {
       "type": "array",
       "items": {

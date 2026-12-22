@@ -12,6 +12,7 @@ venv/
 
 # Runtime data (created by the engine; never committed)
 data/
+config/broker_profile.json
 
 # Local overrides / editor state
 .mlai/settings.local.json

@@ -1449,3 +1449,73 @@ def test_probability_summary_measures_theta_breach():
     assert empty["n"] == 0
     assert empty["max"] is None
     assert empty["can_clear_theta_dir"] is False
+
+
+def test_signal_overlay_directional_provisional_policy(store):
+    from core.signal_engine import PROVISIONAL_LABEL, SignalEngine
+
+    store.registry.load()
+    template = store.registry.templates["trend_follow"]
+    bars = _uptrend_bars()
+    bar_close = bars[-1].open_time_utc + timedelta(minutes=15)
+
+    report = {
+        "verdict": "REJECTED",
+        "template_version": template.version,
+        "symbol": "XAUUSD",
+        "timeframe": "M15",
+        "probabilities_for_live": {
+            "UP": {"up": 0.62, "down": 0.20, "neutral": 0.18, "n": 50},
+            "DOWN": {"up": 0.25, "down": 0.60, "neutral": 0.15, "n": 40},
+            "NONE": {"up": 0.40, "down": 0.40, "neutral": 0.20, "n": 30},
+            "base": {"up": 0.40, "down": 0.40, "neutral": 0.20, "n": 120},
+        },
+    }
+    fake = SimpleNamespace(
+        evaluation=SimpleNamespace(latest=lambda: {"templates": {"trend_follow": report}}),
+        bar_store=SimpleNamespace(get_bars=lambda symbol, timeframe, limit=1200: list(bars)),
+        model_under_review=lambda template_id: False,
+    )
+    provisional_settings = store.settings.model_copy(deep=True)
+    provisional_settings.strategy.signal_policy = "directional_provisional"
+
+    overlay = SignalEngine._template_overlay(
+        fake,
+        template=template,
+        symbol="XAUUSD",
+        timeframe="M15",
+        bar_close=bar_close,
+        tf_seconds=900,
+        pip_size=0.01,
+        spread_pips=2.0,
+        settings=provisional_settings,
+        market_doc=None,
+    )
+    assert overlay["validated"] is False
+    assert overlay["provisional"] is True
+    assert overlay["provisional_label"] == PROVISIONAL_LABEL
+    assert overlay["signal_policy"] == "directional_provisional"
+    assert overlay["verdict"] == "REJECTED"
+    assert overlay["direction"] == "UP"
+    assert overlay["probability"]["up"] == pytest.approx(0.62)
+    assert overlay["p_tp_before_sl"] == pytest.approx(0.62)
+    assert overlay["ev_net"] is not None
+    assert overlay["probability_source"] == "oos_conditional_frequency"
+    assert overlay["model_id"] == "baseline_trend_follow"
+
+    default_overlay = SignalEngine._template_overlay(
+        fake,
+        template=template,
+        symbol="XAUUSD",
+        timeframe="M15",
+        bar_close=bar_close,
+        tf_seconds=900,
+        pip_size=0.01,
+        spread_pips=2.0,
+        settings=store.settings,
+        market_doc=None,
+    )
+    assert default_overlay["validated"] is False
+    assert default_overlay["provisional"] is False
+    assert default_overlay["provisional_label"] is None
+    assert default_overlay["direction"] == "UNCERTAIN"

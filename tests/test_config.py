@@ -221,3 +221,17 @@ def test_socket_port_default_18089_and_rejects_engine_port_collision(store):
         "PES_EA_Connector/MQL5_resources/PES_Socket.mqh",
     ):
         assert "8090" not in (REPO_ROOT / rel).read_text(encoding="utf-8"), rel
+
+
+def test_signal_policy_defaults_validated_only_and_accepts_directional_provisional(store):
+    assert store.settings.strategy.signal_policy == "validated_only"
+
+    payload = json.loads(json.dumps(store.settings.model_dump(mode="json")))
+    payload["strategy"]["signal_policy"] = "directional_provisional"
+    updated, diff = store.update_settings(payload)
+    assert updated.strategy.signal_policy == "directional_provisional"
+    assert {"path": "strategy.signal_policy", "old": "validated_only", "new": "directional_provisional"} in diff
+
+    payload["strategy"]["signal_policy"] = "always_buy"
+    with pytest.raises(SettingsValidationError):
+        store.update_settings(payload)

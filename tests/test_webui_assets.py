@@ -162,3 +162,29 @@ def test_phase3_diagnostics_panel_control_section_and_optional_toggle():
         assert marker in app_js, marker
     for marker in (".diag-list", ".diag-item", ".settings-toggle-row"):
         assert marker in styles, marker
+
+
+def test_phase4_phase5_signal_policy_labels_in_webui_and_ea():
+    js = (WEBUI / "app.js").read_text(encoding="utf-8")
+    for marker in (
+        "fallback: belum ada laporan validated",
+        "directional_provisional",
+        "PROVISIONAL — belum tervalidasi",
+        "'strategy.signal_policy'",
+        "presetModelLabel",
+    ):
+        assert marker in js, marker
+    assert "stub_rule@" not in js
+
+    mq5 = (EA_DIR / "Predictive_Engine_Connector.mq5").read_text(encoding="utf-8")
+    for marker in (
+        "fallback: belum ada laporan validated",
+        "g_sigVerdict",
+        "g_sigBlockers",
+        "g_sigProvisionalLbl",
+        "BLOCKER : ",
+        "VERDICT : ",
+    ):
+        assert marker in mq5, marker
+    json_src = (EA_DIR / "MQL5_resources" / "PES_Json.mqh").read_text(encoding="utf-8")
+    assert "PeJsonGetArray" in json_src

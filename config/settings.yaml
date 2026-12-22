@@ -27,6 +27,10 @@ symbol:
 
 strategy:
   template: "vol_regime_only"   # id template aktif (lihat config/templates/)
+  # validated_only = BUY/SELL hanya dari report VALIDATED (default).
+  # directional_provisional = arah baseline boleh keluar sebagai BUY/SELL
+  # berlabel "PROVISIONAL — belum tervalidasi"; probabilitas & EV apa adanya.
+  signal_policy: "validated_only"
 
 decision:
   theta_dir: 0.55            # ambang arah: p >= theta_dir

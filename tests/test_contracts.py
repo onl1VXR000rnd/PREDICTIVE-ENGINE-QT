@@ -166,3 +166,36 @@ def test_signal_contract_requires_blockers_for_hold(ok_signal):
     with pytest.raises(ContractError) as exc:
         validate_document("signal", doc)
     assert any("blockers" in error for error in exc.value.errors)
+
+
+def test_provisional_signal_requires_policy_and_label(ok_signal):
+    doc = copy.deepcopy(ok_signal)
+    doc["verdict"] = "REJECTED"
+    doc["signal_policy"] = "directional_provisional"
+    doc["provisional"] = True
+    doc["provisional_label"] = "PROVISIONAL — belum tervalidasi"
+    doc["action"] = "BUY"
+    doc["action_label"] = "BUY"
+    doc["gate"] = "LONG"
+    doc["direction"] = "UP"
+    doc["blockers"] = []
+    validate_document("signal", doc)
+
+    bad_policy = copy.deepcopy(doc)
+    bad_policy["signal_policy"] = "validated_only"
+    with pytest.raises(ContractError) as exc:
+        validate_document("signal", bad_policy)
+    assert any("provisional" in error for error in exc.value.errors)
+
+    bad_label = copy.deepcopy(doc)
+    bad_label["provisional_label"] = "BUY"
+    with pytest.raises(ContractError) as exc:
+        validate_document("signal", bad_label)
+    assert any("provisional_label" in error for error in exc.value.errors)
+
+    stale_label = copy.deepcopy(ok_signal)
+    stale_label["provisional"] = False
+    stale_label["provisional_label"] = "PROVISIONAL — belum tervalidasi"
+    with pytest.raises(ContractError) as exc:
+        validate_document("signal", stale_label)
+    assert any("provisional_label" in error for error in exc.value.errors)

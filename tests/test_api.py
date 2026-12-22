@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from conftest import connect_ea, make_handshake, make_heartbeat, make_snapshot
 from core.contracts import validate_document
 
@@ -532,3 +534,100 @@ def test_evaluation_summary_exposes_stale_and_failed_criteria(client):
     entries = {t["id"]: t for t in templates["templates"]}
     assert entries["vol_regime_only"]["release_status"] == "stale"
     assert entries["vol_regime_only"]["stale"] is True
+
+
+def test_signal_exposes_policy_verdict_and_provisional_fields(client):
+    connect_ea(client)
+    r = client.post("/api/v1/engine/recompute")
+    assert r.status_code == 200, r.text
+    doc = r.json()
+    validate_document("signal", doc)
+    assert doc["signal_policy"] == "validated_only"
+    assert doc["provisional"] is False
+    assert doc["provisional_label"] is None
+    assert doc["verdict"] == "NOT_EVALUATED"
+
+
+def test_directional_provisional_policy_emits_labelled_direction(client):
+    connect_ea(client)
+    settings = client.get("/api/v1/settings").json()["settings"]
+    settings["strategy"]["template"] = "trend_follow"
+    settings["strategy"]["signal_policy"] = "directional_provisional"
+    settings["decision"]["theta_dir"] = 0.50
+    settings["decision"]["theta_margin"] = 0.0
+    settings["decision"]["theta_ev_pips"] = -10.0
+    r = client.put("/api/v1/settings", json=settings)
+    assert r.status_code == 200, r.text
+    assert {"path": "strategy.signal_policy", "old": "validated_only", "new": "directional_provisional"} in r.json()["diff"]
+
+    r = client.post("/api/v1/engine/recompute")
+    assert r.status_code == 200, r.text
+    doc = r.json()
+    validate_document("signal", doc)
+    assert doc["signal_policy"] == "directional_provisional"
+    assert doc["verdict"] != "VALIDATED"
+    assert doc["provisional"] is True
+    assert doc["provisional_label"] == "PROVISIONAL — belum tervalidasi"
+    assert doc["blockers"]
+    assert "PROVISIONAL — belum tervalidasi" in doc["reasons"][0]
+
+
+def test_directional_provisional_policy_can_emit_buy_without_validated_verdict(client, app, monkeypatch):
+    from core.signal_engine import PROVISIONAL_LABEL
+
+    connect_ea(client)
+    settings = client.get("/api/v1/settings").json()["settings"]
+    settings["strategy"]["template"] = "trend_follow"
+    settings["strategy"]["signal_policy"] = "directional_provisional"
+    settings["decision"]["theta_dir"] = 0.50
+    settings["decision"]["theta_margin"] = 0.0
+    settings["decision"]["theta_ev_pips"] = -10.0
+    r = client.put("/api/v1/settings", json=settings)
+    assert r.status_code == 200, r.text
+
+    fake_overlay = {
+        "validated": False,
+        "provisional": True,
+        "provisional_label": PROVISIONAL_LABEL,
+        "signal_policy": "directional_provisional",
+        "verdict": "REJECTED",
+        "candidate": "UP",
+        "direction": "UP",
+        "probability": {"up": 0.62, "down": 0.20, "neutral": 0.18},
+        "confidence": 0.62,
+        "ev_net": {"pips": 5.0, "cost_pips": 2.0, "gross_pips": 7.0},
+        "ev_net_pips": 5.0,
+        "p_tp_before_sl": 0.62,
+        "expected_move": {"pips": 6.0, "atr_ratio": 0.5},
+        "model_id": "baseline_trend_follow",
+        "model_version": "1.0.0",
+        "probability_source": "oos_conditional_frequency",
+        "probability_diagnostics": {
+            "source": "oos_conditional_frequency",
+            "theta_dir": 0.5,
+            "p_meta": None,
+            "p_fav": 0.62,
+            "passes_theta_dir": True,
+            "meta_skipped_reason": None,
+        },
+        "blockers": ["release-gate verdict is REJECTED"],
+        "failed_criteria": [],
+        "insufficient_reasons": [],
+        "ml": None,
+    }
+    monkeypatch.setattr(app.state.engine, "_template_overlay", lambda **kwargs: dict(fake_overlay))
+
+    r = client.post("/api/v1/engine/recompute")
+    assert r.status_code == 200, r.text
+    doc = r.json()
+    validate_document("signal", doc)
+    assert doc["verdict"] == "REJECTED"
+    assert doc["provisional"] is True
+    assert doc["provisional_label"] == PROVISIONAL_LABEL
+    assert doc["action"] == "BUY"
+    assert doc["action_label"] == "BUY"
+    assert doc["direction"] == "UP"
+    assert doc["probability"]["up"] == pytest.approx(0.62)
+    assert doc["p_tp_before_sl"] == pytest.approx(0.62)
+    assert doc["ev_net"]["pips"] == pytest.approx(5.0)
+    assert doc["reasons"][0].startswith(PROVISIONAL_LABEL)

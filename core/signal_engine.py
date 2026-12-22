@@ -52,6 +52,9 @@ PHASE0_MODEL_VERSION = "0.1.0"
 PHASE2_FEATURES_VERSION = "1.0.0-l1"
 PHASE3_FEATURES_VERSION = "1.1.0-p3"
 VALIDATED_BASELINES = ("trend_follow", "mean_reversion", "breakout")
+SIGNAL_POLICY_VALIDATED_ONLY = "validated_only"
+SIGNAL_POLICY_PROVISIONAL = "directional_provisional"
+PROVISIONAL_LABEL = "PROVISIONAL — belum tervalidasi"
 
 
 def _round_probs(probs: Mapping[str, Any]) -> dict[str, float]:
@@ -1029,6 +1032,11 @@ class SignalEngine:
                 "meta_skipped_reason": None,
             },
         }
+        policy = str(getattr(getattr(settings, "strategy", None), "signal_policy", SIGNAL_POLICY_VALIDATED_ONLY) or SIGNAL_POLICY_VALIDATED_ONLY)
+        provisional_mode = policy == SIGNAL_POLICY_PROVISIONAL
+        overlay["signal_policy"] = policy
+        overlay["provisional"] = False
+        overlay["provisional_label"] = None
         latest = self.evaluation.latest()
         report = (latest.get("templates") or {}).get(template.id) if isinstance(latest, dict) else None
         verdict = report.get("verdict") if isinstance(report, dict) else None
@@ -1073,12 +1081,15 @@ class SignalEngine:
                 blockers.append(f"report symbol {report.get('symbol')} != active {symbol}")
             if report.get("timeframe") != timeframe:
                 blockers.append(f"report timeframe {report.get('timeframe')} != active {timeframe}")
-        if template.baseline.type not in VALIDATED_BASELINES:
+        baseline_supported = template.baseline.type in VALIDATED_BASELINES
+        if not baseline_supported:
             blockers.append(f"baseline type {template.baseline.type} is not directional-validated")
         if pip_size <= 0:
             blockers.append("pip size is not positive")
         overlay["blockers"] = blockers
-        if blockers:
+        if blockers and not provisional_mode:
+            return overlay
+        if not baseline_supported or pip_size <= 0:
             return overlay
         history = self.bar_store.get_bars(symbol, timeframe, limit=1200)
         bars = [b for b in history if b.open_time_utc + timedelta(seconds=tf_seconds) <= bar_close]
@@ -1087,7 +1098,13 @@ class SignalEngine:
             return overlay
         candidates = baseline_directions(template, bars, settings.market_state, pip_size=pip_size)
         candidate = candidates[-1]
-        overlay["validated"] = True
+        if blockers:
+            # Policy directional_provisional: baseline direction may leave without a
+            # VALIDATED report, always labelled PROVISIONAL with the raw probability/EV.
+            overlay["provisional"] = True
+            overlay["provisional_label"] = PROVISIONAL_LABEL
+        else:
+            overlay["validated"] = True
         overlay["candidate"] = candidate
         overlay["model_id"] = f"baseline_{template.baseline.type}"
         overlay["model_version"] = template.version
@@ -1104,9 +1121,18 @@ class SignalEngine:
             if atr50[-1] is not None and float(atr50[-1]) > 0:
                 atr_ratio = float(atr14[-1]) / float(atr50[-1])
 
-        live = report.get("probabilities_for_live") or {}
+        report_doc = report if isinstance(report, dict) else {}
+        live = report_doc.get("probabilities_for_live") or {}
         if candidate in ("UP", "DOWN"):
-            probs_doc = live.get(candidate) or {}
+            probs_doc = live.get(candidate) if isinstance(live, dict) else None
+            used_fallback_probs = not isinstance(probs_doc, dict) or not probs_doc
+            if used_fallback_probs:
+                base_doc = (live.get("base") if isinstance(live, dict) else None) or {}
+                probs_doc = {
+                    "up": base_doc.get("up", 0.5),
+                    "down": base_doc.get("down", 0.5),
+                    "neutral": base_doc.get("neutral", 0.0),
+                }
             try:
                 up = max(0.0, float(probs_doc.get("up", 1.0 / 3.0)))
                 down = max(0.0, float(probs_doc.get("down", 1.0 / 3.0)))
@@ -1119,7 +1145,7 @@ class SignalEngine:
             ml_info = SignalEngine._meta_overlay(
                 self,
                 template=template,
-                report=report,
+                report=report_doc,
                 bars=bars,
                 candidate=candidate,
                 timeframe=timeframe,
@@ -1130,7 +1156,7 @@ class SignalEngine:
                 theta_dir=effective_theta,
             )
             meta_skipped_reason: str | None = None
-            probability_source = "oos_conditional_frequency"
+            probability_source = "fallback_base_rate" if used_fallback_probs else "oos_conditional_frequency"
             if ml_info is not None:
                 probs = dict(ml_info["probability"])
                 direction = str(ml_info["direction"])
@@ -1140,8 +1166,10 @@ class SignalEngine:
                 overlay["model_version"] = str(ml_info["model_version"])
                 overlay["ml"] = ml_info
             else:
-                ml_block = report.get("ml") if isinstance(report.get("ml"), dict) else {}
-                if not ml_block.get("trained"):
+                ml_block = report_doc.get("ml") if isinstance(report_doc.get("ml"), dict) else {}
+                if not report_doc:
+                    meta_skipped_reason = "no_walk_forward_report"
+                elif not ml_block.get("trained"):
                     meta_skipped_reason = "ml_not_trained"
                 else:
                     meta_skipped_reason = "meta_artifact_or_features_unavailable"
@@ -1544,6 +1572,12 @@ class SignalEngine:
                 "expected_move": {"pips": 0.0, "atr_ratio": 0.0},
                 "model_id": PHASE0_MODEL_ID,
                 "model_version": PHASE0_MODEL_VERSION,
+                "signal_policy": str(
+                    getattr(getattr(settings, "strategy", None), "signal_policy", SIGNAL_POLICY_VALIDATED_ONLY)
+                    or SIGNAL_POLICY_VALIDATED_ONLY
+                ),
+                "provisional": False,
+                "provisional_label": None,
             }
             if status == "OK":
                 overlay = self._template_overlay(
@@ -1595,8 +1629,10 @@ class SignalEngine:
                     )
             risk_doc = risk_assessment.risk if risk_assessment is not None else None
             risk_layer_allow = bool(risk_assessment and risk_assessment.allowed and risk_doc is not None)
+            provisional = bool(overlay.get("provisional"))
+            provisional_label = overlay.get("provisional_label") if provisional else None
             verdict_message = None
-            if status == "OK" and not overlay.get("validated"):
+            if status == "OK" and not overlay.get("validated") and not provisional:
                 overlay_detail = "; ".join(str(b) for b in (overlay.get("blockers") or []))
                 verdict_message = (
                     f"Release-gate verdict is {overlay.get('verdict')}; template is not validated."
@@ -1614,7 +1650,7 @@ class SignalEngine:
                 theta_ev_pips=decision_cfg.theta_ev_pips,
                 candidate=(overlay.get("candidate") if status == "OK" else None),
                 stale_bar=("stale_bar" in missing),
-                verdict_blocked=bool(status == "OK" and not overlay.get("validated")),
+                verdict_blocked=bool(status == "OK" and not overlay.get("validated") and not provisional),
                 verdict_message=verdict_message,
             )
             prob_diag = overlay.get("probability_diagnostics") or {
@@ -1639,6 +1675,28 @@ class SignalEngine:
                             f"Template {template.id}@{template.version} is VALIDATED by the walk-forward release gate; "
                             "the baseline rule returned NONE on this bar.",
                         ]
+                elif provisional:
+                    if overlay["candidate"] in ("UP", "DOWN"):
+                        reasons = [
+                            f"{PROVISIONAL_LABEL}: template {template.id}@{template.version} release-gate "
+                            f"verdict is {overlay['verdict']}; baseline candidate {overlay['candidate']} with "
+                            f"p_fav={overlay['p_tp_before_sl']:.2f} and EV_net={overlay['ev_net_pips']:.2f} pips, "
+                            "reported as-is.",
+                        ]
+                    else:
+                        reasons = [
+                            f"{PROVISIONAL_LABEL}: template {template.id}@{template.version} release-gate "
+                            f"verdict is {overlay['verdict']}; the baseline rule returned NONE on this bar.",
+                        ]
+                    for blocker in overlay.get("blockers") or []:
+                        reasons.append(f"Provisional basis: {blocker}.")
+                    for failed in overlay.get("failed_criteria") or []:
+                        reasons.append(
+                            f"Failed criterion {failed.get('label') or failed.get('id')}: "
+                            f"actual {failed.get('actual')} rule {failed.get('comparator')} {failed.get('threshold')}"
+                            + (f" ({failed.get('note')})" if failed.get("note") else "")
+                            + "."
+                        )
                 else:
                     reasons = [
                         f"Template {template.id}@{template.version} release-gate verdict is {overlay['verdict']}; "
@@ -1765,6 +1823,10 @@ class SignalEngine:
                 "action": decision.action,
                 "action_label": decision.action_label,
                 "gate": decision.gate,
+                "verdict": overlay.get("verdict") or "NOT_EVALUATED",
+                "signal_policy": overlay.get("signal_policy") or SIGNAL_POLICY_VALIDATED_ONLY,
+                "provisional": provisional,
+                "provisional_label": provisional_label,
                 "blockers": [dict(b) for b in decision.blockers],
                 "expected_move": dict(overlay["expected_move"]),
                 "ev_net": copy.deepcopy(overlay["ev_net"]),
@@ -1784,7 +1846,11 @@ class SignalEngine:
                         "phase_3_l2_fast_cutter",
                         "phase_5_l4_l5_risk",
                         f"template_verdict={overlay['verdict']}",
-                        "baseline_directional" if overlay["validated"] else "vol_regime_only_fallback",
+                        (
+                            "baseline_directional"
+                            if overlay["validated"]
+                            else ("baseline_directional_provisional" if provisional else "vol_regime_only_fallback")
+                        ),
                     ],
                 },
             }

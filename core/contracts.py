@@ -133,6 +133,16 @@ def _signal_semantic_errors(doc: dict[str, Any]) -> list[str]:
     if action == "HOLD" and not doc.get("blockers"):
         errors.append("blockers: HOLD requires at least one explicit blocker")
 
+    provisional = doc.get("provisional")
+    if provisional is True:
+        if doc.get("signal_policy") != "directional_provisional":
+            errors.append("provisional: requires signal_policy 'directional_provisional'")
+        label = doc.get("provisional_label")
+        if not isinstance(label, str) or "PROVISIONAL" not in label or "belum tervalidasi" not in label:
+            errors.append("provisional_label: must state 'PROVISIONAL — belum tervalidasi'")
+    elif provisional is False and doc.get("provisional_label") is not None:
+        errors.append("provisional_label: must be null when provisional is false")
+
     timeframe = doc["timeframe"]
     step = timedelta(minutes=tf_minutes(timeframe))
     bar_open = parse_utc(doc["as_of_bar_open_utc"])
