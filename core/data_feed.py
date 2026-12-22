@@ -46,10 +46,25 @@ def floor_utc(dt: datetime, step_seconds: int) -> datetime:
     return datetime.fromtimestamp(stamp, tz=timezone.utc)
 
 
+def expected_bar_close(now: datetime, step_seconds: int, offset_minutes: int = 0) -> datetime:
+    """Tutup bar terakhir yang sudah closed menurut jam broker (offset menit).
+
+    Batas bar mengikuti tengah malam/jam dinding waktu broker, lalu dikonversi
+    kembali ke UTC. Untuk offset yang merupakan kelipatan durasi bar (mis. H1/M15
+    dengan offset jam bulat) hasilnya sama dengan floor_utc; untuk D1/H4 batasnya
+    bergeser sesuai offset broker.
+    """
+
+    offset = timedelta(minutes=int(offset_minutes))
+    broker_now = now.astimezone(timezone.utc) + offset
+    return floor_utc(broker_now, step_seconds) - offset
+
+
 class DataFeed(ABC):
     """Kontrak minimum yang dibutuhkan SignalEngine dari sumber data."""
 
     name: str = "abstract"
+    broker_aligned: bool = False
 
     @abstractmethod
     def is_connected(self) -> bool:

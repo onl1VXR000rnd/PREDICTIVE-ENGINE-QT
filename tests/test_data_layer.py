@@ -1153,3 +1153,39 @@ def test_mt5_feed_get_bars_handles_numpy_ndarray_rates():
 
     client.copy_rates_from_pos = lambda *_args: np.array([], dtype=object)
     assert feed.get_bars("XAUUSD", "M15", limit=3) == []
+
+
+def test_engine_mt5_d1_fresh_with_broker_gmt_offset(tmp_path, store):
+    # Regresi: D1 broker GMT+2 (bar buka 00:00 broker = 22:00 UTC hari sebelumnya)
+    # dulu selalu stale_bar karena engine membandingkan dengan 00:00 UTC.
+    now = datetime(2026, 12, 22, 14, 49, 54, tzinfo=timezone.utc)
+    gmt_offset = 120
+    server_now = now + timedelta(minutes=gmt_offset)
+    server_day = datetime(2026, 12, 21, 0, 0, 0)
+    rows = [_rate(_epoch(server_day + timedelta(days=1)), 2660.0)]  # pos 0: bar forming
+    rows += [
+        _rate(_epoch(server_day - timedelta(days=i)), 2650.0 - i * 0.1)
+        for i in range(60)
+    ]
+    mt5_client = FakeMT5Client(
+        symbols=["XAUUSD.m"],
+        bars={("XAUUSD.m", FakeMT5Client.TIMEFRAME_D1): rows},
+        tick_time=_epoch(server_now),
+    )
+    mt5_feed = MT5Feed(client=mt5_client)
+    mt5_feed.connect()
+    app = create_app(store=store, feed=mt5_feed, data_dir=tmp_path / "data", clock=lambda: now)
+    from fastapi.testclient import TestClient
+
+    client = TestClient(app, raise_server_exceptions=False)
+    payload = client.get("/api/v1/settings").json()["settings"]
+    payload["symbol"]["timeframe"] = "D1"
+    payload["symbol"]["bars_required"] = 50
+    payload["symbol"]["backfill_bars"] = 500
+    assert client.put("/api/v1/settings", json=payload).status_code == 200
+    connect_ea(client, now=now, gmt_offset=gmt_offset, timeframe="D1")
+
+    doc = client.post("/api/v1/engine/recompute").json()
+    assert doc["data_quality"]["fresh"] is True
+    assert "stale_bar" not in doc["data_quality"]["missing"]
+    assert doc["as_of_bar_close_utc"] == "2026-12-21T22:00:00Z"

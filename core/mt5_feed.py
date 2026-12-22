@@ -55,6 +55,7 @@ class MT5Feed(DataFeed):
     """Feed candle closed dari MT5 Python API dengan resolusi sufiks otomatis."""
 
     name = "mt5"
+    broker_aligned = True
 
     def __init__(
         self,

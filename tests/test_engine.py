@@ -10,9 +10,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from conftest import ANCHOR_UTC, SATURDAY_UTC, connect_ea, make_snapshot
-from core.data_feed import FixtureFeed, floor_utc
+from core.data_feed import FixtureFeed, expected_bar_close, floor_utc
 from core.server import create_app
-from core.signal_engine import is_market_open, pip_size_from_point, resolve_sessions
+from core.signal_engine import (
+    is_market_open,
+    latest_trading_bar_close,
+    pip_size_from_point,
+    resolve_sessions,
+)
 from core.storage import Storage
 
 
@@ -145,6 +150,37 @@ def test_is_market_open_respects_weekday_and_offset():
     # Batas inklusif.
     assert is_market_open(datetime(2026, 12, 16, 8, 0, tzinfo=timezone.utc), day_windows, 0) is True
     assert is_market_open(datetime(2026, 12, 16, 16, 59, tzinfo=timezone.utc), day_windows, 0) is True
+
+
+def test_expected_bar_close_follows_broker_clock_for_d1_h4_and_intraday():
+    now = datetime(2026, 12, 22, 14, 49, 54, tzinfo=timezone.utc)
+    # Broker GMT+2 (Selasa 16:49 waktu broker): D1 yang sudah closed = Senin 2026-12-21.
+    assert expected_bar_close(now, 86400, 120) == datetime(2026, 12, 21, 22, 0, tzinfo=timezone.utc)
+    # UTC murni (offset 0) tetap seperti floor_utc.
+    assert expected_bar_close(now, 86400, 0) == datetime(2026, 12, 22, 0, 0, tzinfo=timezone.utc)
+    # Broker GMT+3: batas D1 bergeser ke 21:00 UTC.
+    assert expected_bar_close(now, 86400, 180) == datetime(2026, 12, 21, 21, 0, tzinfo=timezone.utc)
+    # Zona DST (offset berubah +60 -> +120): batas D1 ikut offset aktif.
+    assert expected_bar_close(now, 86400, 60) == datetime(2026, 12, 21, 23, 0, tzinfo=timezone.utc)
+    # H4 ikut jam broker: 16:49 broker (offset +2) -> bar 12:00-16:00 tutup 16:00 broker = 14:00 UTC.
+    assert expected_bar_close(now, 14400, 120) == datetime(2026, 12, 22, 14, 0, tzinfo=timezone.utc)
+    assert expected_bar_close(now, 14400, 0) == datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+    # H1/M15 dengan offset jam bulat tidak berubah dibanding floor_utc.
+    assert expected_bar_close(now, 3600, 120) == floor_utc(now, 3600) == datetime(2026, 12, 22, 14, 0, tzinfo=timezone.utc)
+    assert expected_bar_close(now, 900, 120) == floor_utc(now, 900) == datetime(2026, 12, 22, 14, 45, tzinfo=timezone.utc)
+
+
+def test_latest_trading_bar_close_skips_weekend_slots():
+    windows = _windows()
+    # Senin 12:00 waktu broker (offset +2) -> 10:00 UTC. Slot D1 Minggu dan Sabtu dilewati.
+    monday_utc = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
+    raw = expected_bar_close(monday_utc, 86400, 120)
+    assert raw == datetime(2026, 12, 20, 22, 0, tzinfo=timezone.utc)
+    assert latest_trading_bar_close(raw, 86400, 120, windows) == datetime(2026, 12, 18, 22, 0, tzinfo=timezone.utc)
+    # H4 Senin 01:00 broker (Sabtu-Minggu lewat) -> bar trading terakhir Jumat 20:00-24:00 broker.
+    monday_early = datetime(2026, 12, 21, 1, 0, tzinfo=timezone.utc) - timedelta(hours=2)
+    raw_h4 = expected_bar_close(monday_early, 14400, 120)
+    assert latest_trading_bar_close(raw_h4, 14400, 120, windows) == datetime(2026, 12, 18, 22, 0, tzinfo=timezone.utc)
 
 
 def test_resolve_sessions_fallback_vs_ea(store):

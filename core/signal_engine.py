@@ -28,7 +28,7 @@ from core.bar_store import BarStore
 from core.broker_profile import BrokerProfileStore
 from core.config import ConfigStore
 from core.contracts import format_offset, format_utc, tf_minutes, validate_document
-from core.data_feed import Bar, DataFeed, floor_utc
+from core.data_feed import Bar, DataFeed, expected_bar_close
 from core.decision import derive_decision
 from core.features import FEATURES_VERSION, attach_ea_features, attach_l1_snapshot, build_price_features
 from core.forward import apply_drift_status, build_forward_report, extract_oos_reference
@@ -410,6 +410,52 @@ def is_market_open(now_utc: datetime, windows: list[SessionTuple], gmt_offset_mi
     return any(day == mql_day and start <= minute_of_day <= end for day, start, end in windows)
 
 
+def _bar_overlaps_sessions(
+    bar_open_local: datetime, bar_close_local: datetime, windows: list[SessionTuple]
+) -> bool:
+    """True bila interval [bar_open_local, bar_close_local) menyentuh window sesi."""
+
+    cursor = bar_open_local.date()
+    last_date = (bar_close_local - timedelta(seconds=1)).date()
+    while cursor <= last_date:
+        day_start = datetime(cursor.year, cursor.month, cursor.day)
+        day_end = day_start + timedelta(days=1)
+        seg_start = max(bar_open_local, day_start)
+        seg_end = min(bar_close_local, day_end)
+        if seg_end > seg_start:
+            start_min = (seg_start - day_start).total_seconds() / 60.0
+            end_min = (seg_end - day_start).total_seconds() / 60.0
+            mql_day = (cursor.weekday() + 1) % 7
+            for day, window_start, window_end in windows:
+                if day == mql_day and window_start < end_min and (window_end + 1) > start_min:
+                    return True
+        cursor += timedelta(days=1)
+    return False
+
+
+def latest_trading_bar_close(
+    bar_close: datetime,
+    tf_seconds: int,
+    gmt_offset_minutes: int,
+    windows: list[SessionTuple],
+    max_days: int = 10,
+) -> datetime:
+    """Tutup bar terakhir yang periodenya menyentuh sesi trading (lewati weekend/libur)."""
+
+    if not windows or tf_seconds <= 0:
+        return bar_close
+    offset = timedelta(minutes=int(gmt_offset_minutes))
+    lower_bound = bar_close - timedelta(days=max_days)
+    candidate = bar_close
+    while candidate > lower_bound:
+        close_local = (candidate + offset).replace(tzinfo=None)
+        open_local = close_local - timedelta(seconds=tf_seconds)
+        if _bar_overlaps_sessions(open_local, close_local, windows):
+            return candidate
+        candidate -= timedelta(seconds=tf_seconds)
+    return bar_close
+
+
 def pip_size_from_point(point: float, digits: int) -> float:
     """1 pip = 10 point untuk simbol 2/3/5 digit; selain itu 1 pip = 1 point."""
 
@@ -526,10 +572,16 @@ class SignalEngine:
                 self.ea.tick(now)
                 self.try_reconnect_feed()
                 settings = self.store.settings
+                symbol = settings.symbol.symbol
                 tf_seconds = tf_minutes(settings.symbol.timeframe) * 60
-                bar_close = floor_utc(now, tf_seconds)
-                trigger = bar_close + timedelta(seconds=tf_seconds + settings.general.settle_delay_seconds)
-                marker = (settings.symbol.symbol, settings.symbol.timeframe, bar_close)
+                broker_symbol = f"{symbol}{settings.symbol.broker_suffix}"
+                _windows, _source, gmt_offset = resolve_sessions(
+                    self.store, self.ea.latest_snapshot(), symbol, broker_symbol
+                )
+                bar_offset = gmt_offset if getattr(self.feed, "broker_aligned", False) else 0
+                bar_close = expected_bar_close(now, tf_seconds, bar_offset)
+                trigger = bar_close + timedelta(seconds=settings.general.settle_delay_seconds)
+                marker = (symbol, settings.symbol.timeframe, bar_close)
                 if now >= trigger and self._last_cycle_marker != marker:
                     # Tandai lebih dulu agar bar yang error tidak diretry tiap 0.5 detik.
                     self._last_cycle_marker = marker
@@ -1227,8 +1279,6 @@ class SignalEngine:
             timeframe = settings.symbol.timeframe
             tf_min = tf_minutes(timeframe)
             tf_seconds = tf_min * 60
-            bar_close = floor_utc(now, tf_seconds)
-            bar_open = bar_close - timedelta(seconds=tf_seconds)
             broker_symbol = f"{symbol}{settings.symbol.broker_suffix}"
             risk = settings.risk
             decision_cfg = settings.decision
@@ -1236,6 +1286,9 @@ class SignalEngine:
             ea_online = self.ea.is_online(now)
             snapshot = self.ea.latest_snapshot()
             windows, sessions_source, gmt_offset = resolve_sessions(self.store, snapshot, symbol, broker_symbol)
+            bar_offset = gmt_offset if getattr(self.feed, "broker_aligned", False) else 0
+            bar_close = expected_bar_close(now, tf_seconds, bar_offset)
+            bar_open = bar_close - timedelta(seconds=tf_seconds)
             market_open = is_market_open(now, windows, gmt_offset)
 
             # ---------------------------------------------------- data quality
@@ -1260,7 +1313,16 @@ class SignalEngine:
                 if tail:
                     last_bar = tail[-1]
                     last_close = last_bar.open_time_utc + timedelta(seconds=tf_seconds)
-                    fresh = abs((last_close - bar_close).total_seconds()) <= 1.0 and age_seconds <= 2 * tf_seconds
+                    if abs((last_close - bar_close).total_seconds()) <= 1.0:
+                        fresh = True
+                    else:
+                        trading_close = latest_trading_bar_close(
+                            bar_close, tf_seconds, bar_offset, windows
+                        )
+                        too_old = (trading_close - last_close).total_seconds() > tf_seconds + 1.0
+                        too_new = (last_close - bar_close).total_seconds() > 1.0
+                        fresh = not too_old and not too_new
+                    fresh = fresh and age_seconds <= 2 * tf_seconds
 
             spread_pips = float(self.feed.spread_pips(symbol))
             pip_size = 0.0
