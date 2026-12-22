@@ -47,8 +47,9 @@ drift chart; thresholds live under `forward:` in `config/settings.yaml`.
 |---|---|---|
 | Contract schemas (v1.0.0) | `schemas/*.schema.json` | `signal`, `ea_snapshot`, `broker_profile`, `event` |
 | Engine | `core/` | `config.py`, `contracts.py`, `decision.py`, `data_feed.py`, `bar_store.py`, `mt5_feed.py`, `broker_profile.py`, `market_state.py`, `labeling.py`, `features.py`, `models.py`, `ml_eval.py`, `backtest.py`, `risk.py`, `forward.py`, `storage.py`, `signal_engine.py`, `server.py` |
-| Launcher | `StartPredictiveEngine.py` | Single command starts API + WebUI on fixed port 8089 |
-| WebUI | `webui/` | Vanilla HTML/CSS/JS, vendored Tailwind browser build, local SVG icons, fixed 2560x1440 layout; Decision Gauge with threshold band; Evaluation tab shows walk-forward folds, release gate, template comparison, ML calibration chart, ablation table, Phase 6 Forward vs Backtest scoreboard and drift chart, and report JSON viewer; template dropdown in Settings |
+| Launcher | `StartPredictiveEngine.py` | Dependency preflight table, fixed port 8089, browser auto-open, in-process restart endpoint |
+| Setup script | `SetupPredictiveEngine.py` | One command: creates `.venv`, installs `requirements.txt` (+ optional `MetaTrader5` on Windows), checks bundled WebUI assets, launches the engine |
+| WebUI | `webui/` | Vanilla HTML/CSS/JS, vendored Tailwind browser build, local SVG icons, fixed 2560x1440 layout; Decision Gauge with threshold band; Evaluation tab shows walk-forward folds, release gate, template comparison, ML calibration chart, ablation table, Phase 6 Forward vs Backtest scoreboard and drift chart, and report JSON viewer; editable Settings tab (inline validation, Apply/Discard) and Feed & engine restart panel |
 | EA Connector v0 | `PES_EA_Connector/Predictive_Engine_Connector.mq5` | Handshake, heartbeat, snapshot, signal polling (409/404), `received`/`expired` ACKs, HUD, arrows/alerts only for `BUY`/`SELL` |
 | Config | `config/settings.yaml`, `config/templates/{trend_follow,mean_reversion,breakout,conservative,vol_regime_only}.json`, `config/sessions_default.json`, `config/ea_indicators.json` | `market_state` (L1), `backtest` (walk-forward + release gate), `risk` (sizing/Monte Carlo/gate) and `forward` (scoreboard/drift/under_review) sections |
 | Tests | `tests/` | `pytest` suite covering schemas, decision derivation (exhaustive truth table), config validation, API flow, gating, L0 data layer, L1 models, L2 labeling/features/backtest/gate, Phase 5 risk/Monte Carlo/EV cost/outcome, and Phase 6 forward scoreboard/calibration drift/under_review |
@@ -72,11 +73,24 @@ What Phase 6 does **not** do yet:
 - The Linux/macOS path is supported for the engine tests only; `MetaTrader5` is not
   installed or imported in Phase 0.
 
-## Install (Windows PowerShell)
+## Install & run (Windows PowerShell, one command)
 
 ```powershell
 git clone https://github.com/onl1VXR000rnd/PREDICTIVE-ENGINE-QT.git
 cd PREDICTIVE-ENGINE-QT
+py -3.13 SetupPredictiveEngine.py
+```
+
+`SetupPredictiveEngine.py` creates `.venv`, installs `requirements.txt` (and tries
+the optional `MetaTrader5` package on Windows), checks the bundled WebUI assets
+(Tailwind is local at `webui/vendor/tailwind-browser.js`; no npm or CDN), then
+launches `StartPredictiveEngine.py` with the `.venv` Python. Flags:
+`--skip-install`, `--no-mt5`, `--no-browser`, `--feed auto|fixture|mt5`,
+`--data-dir`, `--config-dir`.
+
+Manual alternative:
+
+```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python -m pip install --upgrade pip
 .\.venv\Scripts\python -m pip install -r requirements.txt
@@ -88,29 +102,31 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python StartPredictiveEngine.py
 ```
 
-The launcher prints the WebUI URL, opens the browser, starts the engine scheduler,
-and listens on `http://127.0.0.1:8000` (if the port is busy it tries 8001..8010 and
-prints the one it took). Useful flags:
+The launcher first prints a dependency preflight table for every package in
+`requirements.txt` (`[OK]`, `[DIFF]`, `[OPTIONAL]`, `[MISSING]`); a missing
+required package stops with exit code 2 and the install hint. It then loads and
+validates the config, prints the WebUI URL, opens the default browser, starts the
+engine scheduler, and listens on the fixed `http://127.0.0.1:8089` (if the port
+is busy it stops with a clear error; no port shifting). Useful flags:
 
 | Flag | Meaning |
 |---|---|
-| `--port 8000` | Preferred port (shifts up to +10 if busy) |
 | `--config-dir config` | Directory holding `settings.yaml`, `templates/`, `sessions_default.json`, `ea_indicators.json` |
 | `--data-dir data` | Runtime data (signals, snapshots, logs) |
-| `--feed fixture` | Data feed (only `fixture` exists in Phase 0) |
+| `--feed auto` | `auto` = MT5 if available else fixture; `fixture` = deterministic local data; `mt5` = require MetaTrader 5 |
 | `--no-browser` | Do not open the browser automatically |
 
 Quick health check:
 
 ```powershell
-curl.exe http://127.0.0.1:8000/api/v1/health
+curl.exe http://127.0.0.1:8089/api/v1/health
 ```
 
 Expected: `{"status":"ok","service":"PREDICTIVE ENGINE","version":"0.1.0","phase":0,"schema_version":"1.0.0",...}`
 
 ## API overview
 
-Swagger UI: `http://127.0.0.1:8000/api/docs` (schema at `/api/openapi.json`).
+Swagger UI: `http://127.0.0.1:8089/api/docs` (schema at `/api/openapi.json`).
 Errors use one envelope: `{"error": {"code": "...", "message": "...", "fields": {...}}}`.
 
 | Method | Path | Purpose |
@@ -122,6 +138,7 @@ Errors use one envelope: `{"error": {"code": "...", "message": "...", "fields": 
 | GET | `/api/v1/signals/{id}` | One archived signal with observed `outcome`/`outcome_detail` |
 | POST | `/api/v1/engine/recompute` | Evaluate the latest closed bar now |
 | POST | `/api/v1/engine/start` / `stop` / `shutdown` | Scheduler control |
+| POST | `/api/v1/engine/restart` | Restart engine + API server in-process; optional body `{"feed": "auto" \| "fixture" \| "mt5"}` switches the feed |
 | GET / PUT | `/api/v1/settings` | Read or update validated settings (host/port/`schema_version` read-only) |
 | GET | `/api/v1/templates` | Template registry summary with release status per template |
 | GET | `/api/v1/market-state/latest` | Latest L1 market state document (404 `NO_MARKET_STATE`) |
@@ -151,7 +168,7 @@ Runtime files under `data/` (git-ignored):
 
 ## EA Connector (manual, Windows)
 
-See `docs/MANUAL_TEST_WINDOWS.md`. In short: allow `http://127.0.0.1:8000` under
+See `docs/MANUAL_TEST_WINDOWS.md`. In short: allow `http://127.0.0.1:8089` under
 Tools > Options > Expert Advisors > Allow WebRequest, compile
 `PES_EA_Connector/Predictive_Engine_Connector.mq5` in MetaEditor, and attach it to
 an XAUUSD M15 chart. The chart HUD shows `ENGINE : ONLINE` and the latest signal

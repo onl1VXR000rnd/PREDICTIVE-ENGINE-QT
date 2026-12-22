@@ -5,24 +5,51 @@ Satu perintah:
     python StartPredictiveEngine.py
 
 Alur:
-1) cek dependensi + load/validasi config
+1) preflight dependensi (tabel semua paket requirements.txt) + load/validasi config
 2) pilih feed: --feed auto (MT5 jika tersedia, fallback fixture) | mt5 | fixture
 3) bind FIXED 127.0.0.1:8089 (tanpa port shifting; berhenti jelas jika terpakai)
 4) jalankan server + engine loop, buka WebUI.
+5) restart in-process lewat POST /api/v1/engine/restart (opsional ganti feed)
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import platform
+import re
 import socket
 import sys
 import threading
 import time
 import webbrowser
+from importlib import import_module, metadata
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
+REQUIREMENTS_PATH = REPO_ROOT / "requirements.txt"
+
+# Nama distribusi (requirements.txt) -> nama modul yang di-import.
+DIST_IMPORT_NAMES = {
+    "fastapi": "fastapi",
+    "uvicorn": "uvicorn",
+    "pydantic": "pydantic",
+    "pyyaml": "yaml",
+    "jsonschema": "jsonschema",
+    "httpx": "httpx",
+    "numpy": "numpy",
+    "pandas": "pandas",
+    "duckdb": "duckdb",
+    "pyarrow": "pyarrow",
+    "arch": "arch",
+    "hmmlearn": "hmmlearn",
+    "lightgbm": "lightgbm",
+    "pytest": "pytest",
+    "metatrader5": "MetaTrader5",
+}
+# Paket yang boleh tidak ada: pytest (dev/test) dan MetaTrader5 (Windows, opsional).
+OPTIONAL_PACKAGES = {"pytest", "metatrader5"}
+FEED_CHOICES = ("auto", "fixture", "mt5")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -55,6 +82,86 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def parse_requirements(path: Path | None = None) -> list[tuple[str, str | None]]:
+    """Baca requirements.txt -> [(nama_distribusi, versi_pin|None)]."""
+
+    req_path = Path(path) if path is not None else REQUIREMENTS_PATH
+    items: list[tuple[str, str | None]] = []
+    try:
+        text = req_path.read_text(encoding="utf-8")
+    except OSError:
+        return items
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or line.startswith(("-", "http://", "https://", "git+")):
+            continue
+        match = re.match(r"^([A-Za-z0-9_.-]+)\s*(?:==\s*([^\s;]+))?", line)
+        if not match:
+            continue
+        items.append((match.group(1), match.group(2)))
+    return items
+
+
+def _probe_package(dist_name: str, pinned: str | None, *, optional: bool) -> dict[str, object]:
+    import_name = DIST_IMPORT_NAMES.get(dist_name.lower(), dist_name.replace("-", "_"))
+    entry: dict[str, object] = {
+        "name": dist_name,
+        "import": import_name,
+        "pinned": pinned,
+        "installed": None,
+        "ok": False,
+        "optional": optional,
+        "required": not optional,
+        "error": None,
+    }
+    try:
+        import_module(import_name)
+        entry["ok"] = True
+        try:
+            entry["installed"] = metadata.version(dist_name)
+        except metadata.PackageNotFoundError:
+            entry["installed"] = None
+    except Exception as exc:  # missing package atau DLL rusak
+        entry["error"] = f"{type(exc).__name__}: {exc}"
+    return entry
+
+
+def check_dependencies(requirements_path: Path | None = None) -> list[dict[str, object]]:
+    """Preflight semua dependensi runtime: status import, versi terpasang vs pin."""
+
+    report: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for dist_name, pinned in parse_requirements(requirements_path):
+        key = dist_name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        report.append(_probe_package(dist_name, pinned, optional=key in OPTIONAL_PACKAGES))
+    if "metatrader5" not in seen:
+        report.append(_probe_package("MetaTrader5", None, optional=True))
+    return report
+
+
+def print_dependency_report(report: list[dict[str, object]], stream: object | None = None) -> None:
+    out = stream if stream is not None else sys.stdout
+    out.write(f"Dependency preflight (Python {platform.python_version()}):\n")
+    for entry in report:
+        name = str(entry["name"])
+        pinned = entry.get("pinned")
+        installed = entry.get("installed")
+        if entry.get("ok"):
+            if pinned and installed and str(installed) != str(pinned):
+                tag, detail = "[DIFF]", f"{installed} (pinned {pinned})"
+            else:
+                tag, detail = "[OK]", str(installed or "installed")
+        elif entry.get("optional"):
+            tag, detail = "[OPTIONAL]", "not installed (optional)"
+        else:
+            tag = "[MISSING]"
+            detail = f"needs {pinned}" if pinned else "not importable"
+        out.write(f"  {tag:<10} {name:<14} {detail}\n")
+
+
 def port_available(host: str, port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
@@ -64,6 +171,15 @@ def port_available(host: str, port: int) -> bool:
             return True
         except OSError:
             return False
+
+
+def wait_port_free(host: str, port: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if port_available(host, port):
+            return True
+        time.sleep(0.1)
+    return port_available(host, port)
 
 
 def build_feed(kind: str, settings: object) -> tuple[object, str | None]:
@@ -91,21 +207,20 @@ def build_feed(kind: str, settings: object) -> tuple[object, str | None]:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
 
-    # Cek dependensi lebih awal dengan pesan yang jelas untuk pengguna.
-    try:
-        import duckdb  # noqa: F401
-        import fastapi  # noqa: F401
-        import jsonschema  # noqa: F401
-        import pyarrow  # noqa: F401
-        import pydantic  # noqa: F401
-        import uvicorn
-        import yaml  # noqa: F401
-    except ImportError as exc:
+    # Preflight: tampilkan tabel status semua dependensi sebelum server dijalankan.
+    report = check_dependencies()
+    print_dependency_report(report)
+    missing = [str(entry["name"]) for entry in report if entry.get("required") and not entry.get("ok")]
+    if missing:
         print(
-            f"[ERROR] Missing dependency '{exc.name}'. Run: pip install -r requirements.txt",
+            "[ERROR] Missing required dependencies: "
+            + ", ".join(missing)
+            + ". Run: pip install -r requirements.txt  (or: python SetupPredictiveEngine.py)",
             file=sys.stderr,
         )
         return 2
+
+    import uvicorn
 
     from core import ENGINE_NAME, ENGINE_VERSION, HOST, PHASE, PORT
     from core.config import ConfigError, ConfigStore
@@ -130,99 +245,133 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    try:
-        feed, feed_note = build_feed(args.feed, settings)
-    except RuntimeError as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
-        return 2
-
     server_holder: dict[str, object] = {"server": None}
+    restart_state: dict[str, object] = {"requested": False, "feed": None}
 
     def request_shutdown() -> None:
         srv = server_holder.get("server")
         if srv is not None:
             srv.should_exit = True
 
-    app = create_app(
-        store=store,
-        feed=feed,
-        data_dir=data_dir,
-        clock=utc_now,
-        shutdown_callback=request_shutdown,
-    )
+    def request_restart(feed_choice: str | None = None) -> None:
+        restart_state["requested"] = True
+        restart_state["feed"] = feed_choice
+        request_shutdown()
 
-    log_level = settings.general.log_level.lower()
-    config = uvicorn.Config(
-        app,
-        host=host,
-        port=port,
-        log_level=log_level,
-        access_log=False,
-    )
-    server = uvicorn.Server(config)
-    thread = threading.Thread(
-        target=server.run,
-        name="predictive-engine-server",
-        daemon=True,
-    )
-    thread.start()
-    deadline = time.monotonic() + 10.0
-    while time.monotonic() < deadline and thread.is_alive() and not server.started:
-        time.sleep(0.05)
-    if not server.started:
-        server.should_exit = True
-        thread.join(timeout=3.0)
-        print(f"[ERROR] Could not bind {host}:{port}.", file=sys.stderr)
-        return 1
-
-    server_holder["server"] = server
-    url = f"http://{host}:{port}/"
-    app.state.bus.publish(
-        "INFO",
-        "engine.started",
-        f"{ENGINE_NAME} {ENGINE_VERSION} server listening on {url} (phase {PHASE}, feed={feed.name}).",
-    )
-    if settings.general.auto_start_engine:
-        app.state.engine.start()
-
-    print(f"{ENGINE_NAME} {ENGINE_VERSION} - Phase {PHASE} (L0 - Automated Data)")
-    print(f"WebUI : {url}")
-    print(f"API   : {url}api/v1/health")
-    if feed_note:
-        print(f"Note  : {feed_note}")
-    print(f"Feed  : {feed.name}")
-    print(f"Config: {store.settings_path}")
-    print(f"Data  : {Path(data_dir).resolve()}")
-    print("Stop  : press Ctrl+C (or POST /api/v1/engine/shutdown)")
-
-    if not args.no_browser and settings.general.open_browser_on_start:
-        timer = threading.Timer(0.6, lambda: webbrowser.open(url))
-        timer.daemon = True
-        timer.start()
-
-    try:
-        while thread.is_alive():
-            thread.join(timeout=0.5)
-    except KeyboardInterrupt:
-        print("\nStopping PREDICTIVE ENGINE ...")
-    finally:
+    feed_kind = args.feed
+    first_run = True
+    while True:
+        restart_state["requested"] = False
         try:
-            app.state.engine.stop()
-        except Exception:
-            pass
-        shutdown_feed = getattr(feed, "shutdown", None)
-        if callable(shutdown_feed):
+            feed, feed_note = build_feed(feed_kind, store.settings)
+        except RuntimeError as exc:
+            if first_run:
+                print(f"[ERROR] {exc}", file=sys.stderr)
+                return 2
+            print(f"[WARN] {exc}; falling back to fixture feed.", file=sys.stderr)
+            feed_kind = "fixture"
+            feed, feed_note = build_feed("fixture", store.settings)
+
+        app = create_app(
+            store=store,
+            feed=feed,
+            data_dir=data_dir,
+            clock=utc_now,
+            shutdown_callback=request_shutdown,
+            restart_callback=request_restart,
+        )
+
+        log_level = store.settings.general.log_level.lower()
+        config = uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            log_level=log_level,
+            access_log=False,
+            timeout_graceful_shutdown=2,
+        )
+        server = uvicorn.Server(config)
+        thread = threading.Thread(
+            target=server.run,
+            name="predictive-engine-server",
+            daemon=True,
+        )
+        thread.start()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and thread.is_alive() and not server.started:
+            time.sleep(0.05)
+        if not server.started:
+            server.should_exit = True
+            thread.join(timeout=3.0)
+            print(f"[ERROR] Could not bind {host}:{port}.", file=sys.stderr)
+            return 1
+
+        server_holder["server"] = server
+        url = f"http://{host}:{port}/"
+        app.state.bus.publish(
+            "INFO",
+            "engine.started",
+            f"{ENGINE_NAME} {ENGINE_VERSION} server listening on {url} (phase {PHASE}, feed={feed.name}).",
+        )
+        if store.settings.general.auto_start_engine:
+            app.state.engine.start()
+
+        print(f"{ENGINE_NAME} {ENGINE_VERSION} - Phase {PHASE} (L0 - Automated Data)")
+        print(f"WebUI : {url}")
+        print(f"API   : {url}api/v1/health")
+        if feed_note:
+            print(f"Note  : {feed_note}")
+        print(f"Feed  : {feed.name}")
+        print(f"Config: {store.settings_path}")
+        print(f"Data  : {Path(data_dir).resolve()}")
+        print("Stop  : press Ctrl+C (or POST /api/v1/engine/shutdown)")
+
+        if first_run and not args.no_browser and store.settings.general.open_browser_on_start:
+            timer = threading.Timer(0.6, lambda: webbrowser.open(url))
+            timer.daemon = True
+            timer.start()
+
+        interrupted = False
+        try:
+            while thread.is_alive():
+                thread.join(timeout=0.5)
+        except KeyboardInterrupt:
+            interrupted = True
+            print("\nStopping PREDICTIVE ENGINE ...")
+        finally:
             try:
-                shutdown_feed()
+                app.state.engine.stop()
             except Exception:
                 pass
-        server.should_exit = True
-        thread.join(timeout=5.0)
-        try:
-            app.state.bus.publish("INFO", "engine.stopped", f"{ENGINE_NAME} server stopped.")
-        except Exception:
-            pass
-    return 0
+            shutdown_feed = getattr(feed, "shutdown", None)
+            if callable(shutdown_feed):
+                try:
+                    shutdown_feed()
+                except Exception:
+                    pass
+            server.should_exit = True
+            thread.join(timeout=5.0)
+            try:
+                app.state.bus.publish("INFO", "engine.stopped", f"{ENGINE_NAME} server stopped.")
+            except Exception:
+                pass
+
+        if interrupted:
+            return 0
+        if restart_state["requested"]:
+            next_feed = str(restart_state["feed"] or feed_kind)
+            server_holder["server"] = None
+            print(f"Restarting PREDICTIVE ENGINE (feed={next_feed}) ...")
+            if not wait_port_free(host, port, timeout=5.0):
+                print(
+                    f"[ERROR] {host}:{port} is still busy after shutdown; cannot restart.",
+                    file=sys.stderr,
+                )
+                return 1
+            feed_kind = next_feed
+            first_run = False
+            continue
+        return 0
 
 
 if __name__ == "__main__":

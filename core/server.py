@@ -41,6 +41,7 @@ _UTC_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
 _SYMBOL_PATTERN = r"^[A-Z0-9][A-Z0-9._#-]{1,31}$"
 _TIMEFRAMES = ("M5", "M15", "M30", "H1", "H4", "D1")
 _LEVELS = ("DEBUG", "INFO", "WARN", "ERROR")
+FEED_CHOICES = ("auto", "fixture", "mt5")
 
 
 class ApiError(Exception):
@@ -136,6 +137,7 @@ def create_app(
     clock: Callable[[], datetime] | None = None,
     webui_dir: Path | str | None = None,
     shutdown_callback: Callable[[], None] | None = None,
+    restart_callback: Callable[[str | None], None] | None = None,
 ) -> FastAPI:
     """Bangun aplikasi FastAPI lengkap dengan store, storage, event bus, EA session, engine."""
 
@@ -183,6 +185,8 @@ def create_app(
     app.state.evaluation = engine.evaluation
     app.state.clock = clock
     app.state.shutdown_callback = shutdown_callback
+    app.state.restart_callback = restart_callback
+    app.state.sse_stop = asyncio.Event()
     app.state.started_monotonic = time.monotonic()
     app.state.started_utc = format_utc(clock())
 
@@ -485,12 +489,48 @@ def create_app(
         return {"running": engine.is_running, "changed": changed}
 
     @app.post("/api/v1/engine/shutdown", tags=["engine"])
-    def engine_shutdown() -> dict[str, Any]:
+    async def engine_shutdown() -> dict[str, Any]:
+        app.state.sse_stop.set()
         engine.stop()
         callback = app.state.shutdown_callback
         if callback is not None:
             callback()
         return {"shutting_down": True}
+
+    @app.post("/api/v1/engine/restart", tags=["engine"])
+    async def engine_restart(request: Request) -> dict[str, Any]:
+        raw = await request.body()
+        feed_choice: str | None = None
+        if raw and raw.strip():
+            try:
+                payload = json.loads(raw)
+            except Exception as exc:
+                raise ApiError(400, "INVALID_JSON", "Request body must be valid JSON.") from exc
+            if not isinstance(payload, dict):
+                raise ApiError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "Request body must be a JSON object.",
+                    {"body": "must be an object"},
+                )
+            feed_choice = payload.get("feed")
+            if feed_choice is not None and feed_choice not in FEED_CHOICES:
+                raise ApiError(
+                    422,
+                    "VALIDATION_ERROR",
+                    "Invalid feed choice.",
+                    {"feed": "must be one of auto, fixture, mt5"},
+                )
+        was_running = engine.is_running
+        app.state.sse_stop.set()
+        engine.stop()
+        callback = app.state.restart_callback
+        if callback is not None:
+            callback(feed_choice)
+            return {"restarting": True, "feed": feed_choice or feed.name, "running": engine.is_running}
+        if was_running:
+            engine.start()
+        return {"restarting": False, "feed": feed.name, "running": engine.is_running}
 
     # ----------------------------------------------------------------- settings
     @app.get("/api/v1/settings", tags=["settings"])
@@ -542,17 +582,28 @@ def create_app(
     async def events_stream(request: Request) -> StreamingResponse:
         async def generator():
             sub_id, queue = bus.subscribe()
+            stop_event = app.state.sse_stop
             try:
                 yield ": connected\n\n"
-                while True:
+                while not stop_event.is_set():
                     if await request.is_disconnected():
                         break
-                    try:
-                        event = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    except asyncio.TimeoutError:
+                    getter = asyncio.create_task(queue.get())
+                    stopper = asyncio.create_task(stop_event.wait())
+                    done, pending = await asyncio.wait(
+                        {getter, stopper}, timeout=15.0, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    if stopper in done:
+                        break
+                    if not done:
                         yield ": keep-alive\n\n"
                         continue
-                    yield _sse_format(event)
+                    if getter in done and not getter.cancelled():
+                        yield _sse_format(getter.result())
             except asyncio.CancelledError:
                 raise
             finally:

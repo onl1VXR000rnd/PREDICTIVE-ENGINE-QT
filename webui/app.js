@@ -114,6 +114,11 @@
     settings: null,
     settingsError: null,
     settingsLoading: false,
+    settingsDraft: null,
+    settingsDirty: {},
+    settingsFieldErrors: {},
+    settingsSaving: false,
+    restarting: false,
     templates: null,
     templatesError: null,
     templatesLoading: false,
@@ -315,6 +320,7 @@
     }
     applyChrome();
     updateClock();
+    updateFeedRestartChrome();
 
     if (state.activeTab === 'overview' && state.overviewLoaded && !state.overviewBusy) {
       const sig = state.status && state.status.signal;
@@ -390,6 +396,10 @@
       return;
     }
     state.settings = res.data.settings;
+    if (!Object.keys(state.settingsDirty).length) {
+      state.settingsDraft = settingsClone(state.settings);
+      state.settingsFieldErrors = {};
+    }
     syncTitlebar();
     showToast('Active context updated (' + label + '). Press Recompute to evaluate the new context.', 'ok');
     await loadStatus();
@@ -1148,24 +1158,260 @@
     },
   };
 
-  function displaySettingsValue(path, value) {
-    if (path.endsWith('api_key_obfuscated')) {
-      return value ? '(set, value hidden)' : '(not set)';
-    }
-    if (value === null || value === undefined) return 'null';
-    if (typeof value === 'boolean') return value ? 'true' : 'false';
-    if (typeof value === 'object') return JSON.stringify(value);
-    return String(value);
+  const SETTING_SELECT_OPTIONS = {
+    'general.log_level': ['DEBUG', 'INFO', 'WARNING', 'ERROR'],
+    'logging.level': ['DEBUG', 'INFO', 'WARNING', 'ERROR'],
+    'symbol.timeframe': ['M5', 'M15', 'M30', 'H1', 'H4', 'D1'],
+  };
+  const SETTING_LOCKED_PATHS = ['general.host', 'general.port', 'schema_version'];
+  const SETTING_SECRET_PATHS = ['market_data.alpha_vantage.api_key_obfuscated'];
+  const SETTING_NULLABLE_PATHS = ['risk.commission_per_lot_override'];
+  const SETTING_SPECIAL_PATHS = ['strategy.template'];
+
+  function settingsClone(obj) {
+    return obj === null || obj === undefined ? obj : JSON.parse(JSON.stringify(obj));
   }
 
-  function flattenSettings(obj, prefix, out) {
+  function settingsGet(obj, path) {
+    return path.split('.').reduce((cur, key) => (cur && typeof cur === 'object' ? cur[key] : undefined), obj);
+  }
+
+  function settingsSet(obj, path, value) {
+    const parts = path.split('.');
+    let cur = obj;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      cur = cur[parts[i]];
+      if (!cur || typeof cur !== 'object') return;
+    }
+    cur[parts[parts.length - 1]] = value;
+  }
+
+  function settingsSame(a, b) {
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+
+  function settingsDirtyCount() {
+    return Object.keys(state.settingsDirty).length;
+  }
+
+  function settingsErrorBanner() {
+    const err = state.settingsError;
+    if (!err) return '';
+    let detail = errorText(err);
+    const fields = err.fields || {};
+    const keys = Object.keys(fields);
+    if (keys.length) detail += ' [' + keys.map((k) => k + ': ' + fields[k]).join('; ') + ']';
+    return banner('error', 'Settings rejected: ' + detail, 'settings-retry');
+  }
+
+  function flattenSettingPaths(obj, prefix, out) {
     Object.keys(obj).forEach((k) => {
       const path = prefix ? prefix + '.' + k : k;
       const v = obj[k];
-      if (v && typeof v === 'object' && !Array.isArray(v)) flattenSettings(v, path, out);
-      else out.push([path, displaySettingsValue(path, v)]);
+      if (v && typeof v === 'object' && !Array.isArray(v)) flattenSettingPaths(v, path, out);
+      else out.push([path, v]);
     });
     return out;
+  }
+
+  function settingInputHtml(path, value) {
+    const id = 'set-' + path.replace(/[^a-zA-Z0-9_-]/g, '-');
+    const locked = SETTING_LOCKED_PATHS.indexOf(path) >= 0;
+    const secret = SETTING_SECRET_PATHS.indexOf(path) >= 0;
+    const nullable = SETTING_NULLABLE_PATHS.indexOf(path) >= 0;
+    const attrs = ' id="' + id + '" data-setting-path="' + escapeHtml(path) + '"';
+    const dis = locked ? ' disabled' : '';
+    if (secret) {
+      return '<input class="input"' + attrs + ' type="text" value="' +
+        escapeHtml(value ? '(set, value hidden)' : '(not set)') + '" disabled autocomplete="off">';
+    }
+    if (!locked && SETTING_SELECT_OPTIONS[path]) {
+      const opts = SETTING_SELECT_OPTIONS[path].slice();
+      if (value !== null && value !== undefined && opts.indexOf(String(value)) < 0) opts.unshift(String(value));
+      let options = '';
+      opts.forEach((opt) => {
+        options += '<option value="' + escapeHtml(opt) + '"' + (String(value) === opt ? ' selected' : '') + '>' +
+          escapeHtml(opt) + '</option>';
+      });
+      return '<select class="select"' + attrs + ' data-setting-type="text">' + options + '</select>';
+    }
+    if (typeof value === 'boolean') {
+      return '<input type="checkbox"' + attrs + ' data-setting-type="bool"' + (value ? ' checked' : '') + dis + '>';
+    }
+    if (typeof value === 'number') {
+      return '<input class="input"' + attrs + ' type="number" step="any" data-setting-type="number"' +
+        (nullable ? ' data-nullable="true"' : '') +
+        ' value="' + escapeHtml(String(value)) + '"' + dis + '>';
+    }
+    if (value === null || value === undefined) {
+      return '<input class="input"' + attrs + ' type="text" data-setting-type="json" placeholder="null or number" value="' +
+        (value === null ? 'null' : '') + '"' + dis + '>';
+    }
+    if (typeof value === 'object') {
+      return '<textarea class="input setting-json"' + attrs + ' data-setting-type="json-array" rows="3"' + dis + '>' +
+        escapeHtml(JSON.stringify(value)) + '</textarea>';
+    }
+    return '<input class="input"' + attrs + ' type="text" data-setting-type="text" value="' +
+      escapeHtml(String(value)) + '" autocomplete="off"' + dis + '>';
+  }
+
+  function settingRowHtml(path, value) {
+    const id = 'set-' + path.replace(/[^a-zA-Z0-9_-]/g, '-');
+    const locked = SETTING_LOCKED_PATHS.indexOf(path) >= 0;
+    const secret = SETTING_SECRET_PATHS.indexOf(path) >= 0;
+    const dirty = !!state.settingsDirty[path];
+    const err = state.settingsFieldErrors[path] || '';
+    let tag = '';
+    if (locked || secret) tag += '<span class="setting-lock">' + (secret ? 'hidden' : 'locked') + '</span>';
+    if (!locked && !secret) tag += '<span class="setting-dirty"' + (dirty ? '' : ' hidden') + '>modified</span>';
+    return '<div class="form-row setting-row' + (dirty ? ' dirty' : '') + (err ? ' has-error' : '') + '">' +
+      '<label for="' + id + '">' + escapeHtml(path) + tag + '</label>' +
+      settingInputHtml(path, value) +
+      '<span class="field-error">' + escapeHtml(err) + '</span></div>';
+  }
+
+  function templateSelectHtml(path, value) {
+    const curTpl = (state.settingsDraft && state.settingsDraft.strategy)
+      ? state.settingsDraft.strategy.template : value;
+    const tpls = (state.templates || []).filter((t) => t.valid);
+    let options = '';
+    tpls.forEach((t) => {
+      const verdict = t.release_status || 'not_evaluated';
+      options += '<option value="' + escapeHtml(t.id) + '"' + (t.id === curTpl ? ' selected' : '') + '>' +
+        escapeHtml(t.id + ' v' + t.version + ' (' + verdict + ')') + '</option>';
+    });
+    if (curTpl && !tpls.some((t) => t.id === curTpl)) {
+      options += '<option value="' + escapeHtml(curTpl) + '" selected>' + escapeHtml(curTpl) + ' (not loaded)</option>';
+    }
+    const dirty = !!state.settingsDirty[path];
+    const err = state.settingsFieldErrors[path] || '';
+    return '<div class="form-row setting-row' + (dirty ? ' dirty' : '') + (err ? ' has-error' : '') + '">' +
+      '<label for="settings-template">' + escapeHtml(path) +
+      ' <span class="setting-dirty"' + (dirty ? '' : ' hidden') + '>modified</span></label>' +
+      '<select class="select" id="settings-template" data-setting-path="' + escapeHtml(path) +
+      '" data-setting-type="text">' + (options || '<option value="">No template</option>') + '</select>' +
+      '<span class="field-error">' + escapeHtml(err) + '</span></div>';
+  }
+
+  function feedRestartHtml() {
+    const st = state.status || {};
+    const feedName = String((st.active && st.active.feed) || '-').toUpperCase();
+    const running = !!(st.engine && st.engine.running);
+    const cur = feedName.indexOf('MT5') >= 0 ? 'mt5' : (feedName.indexOf('FIXTURE') >= 0 ? 'fixture' : 'auto');
+    let opts = '';
+    [
+      ['auto', 'auto (MT5 if available, else fixture)'],
+      ['fixture', 'fixture (deterministic local data)'],
+      ['mt5', 'mt5 (MetaTrader 5 terminal)'],
+    ].forEach((pair) => {
+      opts += '<option value="' + pair[0] + '"' + (pair[0] === cur ? ' selected' : '') + '>' +
+        escapeHtml(pair[1]) + '</option>';
+    });
+    return '<div class="settings-feed-box" id="settings-feed-box">' +
+      '<p class="block-title">Feed &amp; engine restart</p>' +
+      '<dl class="kv">' +
+      '<dt>Current feed</dt><dd id="settings-feed-current">' + escapeHtml(feedName) + '</dd>' +
+      '<dt>Engine</dt><dd id="settings-engine-state">' + (running ? 'RUNNING' : 'STOPPED') + '</dd>' +
+      '<dt>Server bind</dt><dd>127.0.0.1:8089 (fixed)</dd>' +
+      '</dl>' +
+      '<div class="form-row"><label for="restart-feed">Restart with feed</label>' +
+      '<select class="select" id="restart-feed">' + opts + '</select></div>' +
+      '<button class="btn" type="button" id="btn-restart-engine" data-action="engine-restart"' +
+      (state.restarting ? ' disabled' : '') + '>' +
+      (state.restarting ? 'Restarting...' : 'Restart engine') + '</button>' +
+      '<p class="settings-hint">Restart re-initialises the engine and API server in-process (a few seconds). ' +
+      'The WebUI reconnects automatically. Use it to switch between MT5 and fixture feed or to apply startup settings.</p>' +
+      '</div>';
+  }
+
+  function updateFeedRestartChrome() {
+    const box = $('settings-feed-box');
+    if (!box) return;
+    const st = state.status || {};
+    const feedName = String((st.active && st.active.feed) || '-').toUpperCase();
+    const cur = $('settings-feed-current');
+    if (cur) cur.textContent = feedName;
+    const eng = $('settings-engine-state');
+    if (eng) eng.textContent = (st.engine && st.engine.running) ? 'RUNNING' : 'STOPPED';
+    const btn = $('btn-restart-engine');
+    if (btn) {
+      btn.disabled = !!state.restarting;
+      btn.textContent = state.restarting ? 'Restarting...' : 'Restart engine';
+    }
+  }
+
+  function updateSettingsChrome() {
+    const count = settingsDirtyCount();
+    const hasErrors = Object.keys(state.settingsFieldErrors).length > 0;
+    const countEl = $('settings-dirty-count');
+    if (countEl) {
+      countEl.textContent = count === 0 ? 'No unsaved changes'
+        : count + ' unsaved change' + (count === 1 ? '' : 's') + (hasErrors ? ' (fix highlighted fields)' : '');
+      countEl.classList.toggle('has-changes', count > 0 || hasErrors);
+    }
+    const applyBtn = $('btn-settings-apply');
+    if (applyBtn) applyBtn.disabled = state.settingsSaving || count === 0 || hasErrors;
+    const discardBtn = $('btn-settings-discard');
+    if (discardBtn) discardBtn.disabled = state.settingsSaving || (count === 0 && !hasErrors);
+    updateFeedRestartChrome();
+  }
+
+  function parseSettingInput(target) {
+    const type = target.dataset.settingType;
+    if (type === 'bool') return { ok: true, value: !!target.checked };
+    const raw = target.value;
+    if (type === 'number') {
+      const trimmed = String(raw).trim();
+      if (trimmed === '') {
+        if (target.dataset.nullable === 'true') return { ok: true, value: null };
+        return { ok: false, error: 'Enter a number.' };
+      }
+      const num = Number(trimmed);
+      if (!isFinite(num)) return { ok: false, error: 'Enter a valid number.' };
+      return { ok: true, value: num };
+    }
+    if (type === 'json' || type === 'json-array') {
+      const trimmed = String(raw).trim();
+      if (trimmed === '') return { ok: false, error: 'Enter valid JSON (or null).' };
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        return { ok: false, error: 'Invalid JSON.' };
+      }
+      if (type === 'json-array' && !Array.isArray(parsed)) return { ok: false, error: 'Must be a JSON array.' };
+      return { ok: true, value: parsed };
+    }
+    return { ok: true, value: String(raw) };
+  }
+
+  function applySettingField(target) {
+    if (!target || target.disabled) return;
+    const path = target.dataset ? target.dataset.settingPath : '';
+    if (!path || !state.settingsDraft) return;
+    const row = target.closest('.setting-row');
+    const errEl = row ? row.querySelector('.field-error') : null;
+    const parsed = parseSettingInput(target);
+    if (!parsed.ok) {
+      state.settingsFieldErrors[path] = parsed.error;
+      if (errEl) errEl.textContent = parsed.error;
+      if (row) row.classList.add('has-error');
+      updateSettingsChrome();
+      return;
+    }
+    delete state.settingsFieldErrors[path];
+    if (errEl) errEl.textContent = '';
+    if (row) row.classList.remove('has-error');
+    settingsSet(state.settingsDraft, path, parsed.value);
+    const dirty = !settingsSame(settingsGet(state.settingsDraft, path), settingsGet(state.settings, path));
+    if (dirty) state.settingsDirty[path] = true;
+    else delete state.settingsDirty[path];
+    if (row) {
+      row.classList.toggle('dirty', dirty);
+      const mark = row.querySelector('.setting-dirty');
+      if (mark) mark.hidden = !dirty;
+    }
+    updateSettingsChrome();
   }
 
   async function loadSettings() {
@@ -1175,8 +1421,20 @@
     const res = await api('api/v1/settings');
     state.settingsLoading = false;
     if (res.ok) {
+      const hadDirty = settingsDirtyCount() > 0;
       state.settings = res.data.settings;
       state.settingsError = null;
+      if (!hadDirty || !state.settingsDraft) {
+        state.settingsDraft = settingsClone(res.data.settings);
+        state.settingsDirty = {};
+        state.settingsFieldErrors = {};
+      } else {
+        Object.keys(state.settingsDirty).forEach((p) => {
+          if (settingsSame(settingsGet(state.settingsDraft, p), settingsGet(state.settings, p))) {
+            delete state.settingsDirty[p];
+          }
+        });
+      }
     } else {
       state.settingsError = res.error;
     }
@@ -1199,34 +1457,142 @@
       el.innerHTML = stateBox('No settings loaded', 'The engine did not return a settings document.');
       return;
     }
+    if (!state.settingsDraft) state.settingsDraft = settingsClone(state.settings);
     const section = SETTINGS_SECTIONS[state.settingsSection] || SETTINGS_SECTIONS.general;
-    const rows = [];
-    section.keys.forEach((k) => {
-      if (state.settings[k] && typeof state.settings[k] === 'object') flattenSettings(state.settings[k], k, rows);
-    });
     let html = '<h3 class="settings-section-title">' + escapeHtml(section.title) + '</h3>' +
       '<p class="settings-section-desc">' + escapeHtml(section.desc) + '</p>';
-    html += banner('info', 'Settings are read-only here; the active symbol, timeframe and template can be changed from the title bar or the template dropdown below.');
-    if (section.keys.indexOf('general') >= 0) {
-      html += '<p class="block-title">Read-only fields</p>' + kvRows([['general.host (locked)', '127.0.0.1'], ['general.port (locked)', '8089']]);
-    }
-    if (section.keys.indexOf('strategy') >= 0 && state.settings && state.settings.strategy) {
-      const curTpl = state.settings.strategy.template || '';
-      const tpls = (state.templates || []).filter((t) => t.valid);
-      let options = '';
-      tpls.forEach((t) => {
-        const verdict = t.release_status || 'not_evaluated';
-        options += '<option value="' + escapeHtml(t.id) + '"' + (t.id === curTpl ? ' selected' : '') + '>' +
-          escapeHtml(t.id + ' v' + t.version + ' (' + verdict + ')') + '</option>';
-      });
-      if (curTpl && !tpls.some((t) => t.id === curTpl)) {
-        options += '<option value="' + escapeHtml(curTpl) + '" selected>' + escapeHtml(curTpl) + ' (not loaded)</option>';
+    html += '<div class="settings-actions">' +
+      '<button class="btn" type="button" id="btn-settings-apply" data-action="settings-apply">Apply changes</button>' +
+      '<button class="btn" type="button" id="btn-settings-discard" data-action="settings-discard">Discard</button>' +
+      '<span class="settings-dirty-count" id="settings-dirty-count">No unsaved changes</span></div>';
+    if (state.settingsError) html += settingsErrorBanner();
+    if (section.keys.indexOf('general') >= 0) html += feedRestartHtml();
+    const rowsHtml = [];
+    section.keys.forEach((k) => {
+      const src = state.settingsDraft[k] !== undefined ? state.settingsDraft[k] : state.settings[k];
+      if (src && typeof src === 'object') {
+        flattenSettingPaths(src, k, []).forEach((pair) => {
+          if (SETTING_SPECIAL_PATHS.indexOf(pair[0]) >= 0) {
+            rowsHtml.push(templateSelectHtml(pair[0], pair[1]));
+          } else {
+            rowsHtml.push(settingRowHtml(pair[0], pair[1]));
+          }
+        });
       }
-      html += '<div class="form-row"><label for="settings-template">Strategy template</label>' +
-        '<select class="select" id="settings-template" aria-label="Strategy template">' + (options || '<option value="">No template</option>') + '</select></div>';
-    }
-    html += kvRows(rows);
+    });
+    if (rowsHtml.length) html += '<div class="settings-form-grid">' + rowsHtml.join('') + '</div>';
     el.innerHTML = html;
+    updateSettingsChrome();
+  }
+
+  async function applySettings() {
+    if (!state.settingsDraft || state.settingsSaving) return;
+    if (Object.keys(state.settingsFieldErrors).length) {
+      showToast('Fix the highlighted fields before applying.', 'warn');
+      return;
+    }
+    const changedPaths = Object.keys(state.settingsDirty);
+    if (!changedPaths.length) {
+      showToast('No changes to apply.', 'info');
+      return;
+    }
+    state.settingsSaving = true;
+    updateSettingsChrome();
+    const res = await api('api/v1/settings', { method: 'PUT', body: state.settingsDraft });
+    state.settingsSaving = false;
+    if (res.ok) {
+      state.settings = res.data.settings;
+      state.settingsDraft = settingsClone(res.data.settings);
+      state.settingsDirty = {};
+      state.settingsFieldErrors = {};
+      state.settingsError = null;
+      showToast('Settings applied (' + changedPaths.length + ' change' + (changedPaths.length === 1 ? '' : 's') + ').', 'ok');
+      await loadTemplates();
+      await loadStatus();
+      syncTitlebar();
+      if (state.activeTab === 'settings') renderSettings();
+      if (state.activeTab === 'overview') refreshOverview();
+      else if (state.activeTab === 'signals') loadSignals();
+    } else {
+      state.settingsError = res.error;
+      const fields = (res.error && res.error.fields) || {};
+      const errs = {};
+      Object.keys(fields).forEach((key) => { errs[key] = String(fields[key]); });
+      state.settingsFieldErrors = errs;
+      showToast('Settings rejected: ' + errorText(res.error), 'error');
+      renderSettings();
+    }
+  }
+
+  function discardSettings() {
+    if (!state.settings) return;
+    state.settingsDraft = settingsClone(state.settings);
+    state.settingsDirty = {};
+    state.settingsFieldErrors = {};
+    state.settingsError = null;
+    renderSettings();
+    showToast('Unsaved changes discarded.', 'info');
+  }
+
+  function confirmRestartEngine() {
+    if (state.restarting) return;
+    const sel = $('restart-feed');
+    const feedChoice = sel ? sel.value : 'auto';
+    openModal({
+      title: 'Restart PREDICTIVE ENGINE',
+      bodyHtml: '<p>This restarts the local engine and API server in-process with feed <strong>' +
+        escapeHtml(feedChoice) + '</strong>. The WebUI may briefly disconnect and reconnects automatically. ' +
+        'Saved settings stay in effect; unsaved edits stay in this page.</p>',
+      actions: [
+        { label: 'Cancel' },
+        {
+          label: 'Restart engine',
+          close: false,
+          onClick: () => { closeModal(); restartEngine(feedChoice); },
+        },
+      ],
+    });
+  }
+
+  async function waitForEngineBack(timeoutMs) {
+    const deadline = Date.now() + (timeoutMs || 25000);
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      const res = await api('api/v1/health');
+      if (res.ok) return true;
+    }
+    return false;
+  }
+
+  async function restartEngine(feedChoice) {
+    if (state.restarting) return;
+    state.restarting = true;
+    updateFeedRestartChrome();
+    showToast('Restarting engine (' + feedChoice + ') ...', 'info');
+    const res = await api('api/v1/engine/restart', {
+      method: 'POST',
+      body: feedChoice ? { feed: feedChoice } : {},
+    });
+    if (!res.ok) {
+      state.restarting = false;
+      updateFeedRestartChrome();
+      showToast('Restart failed: ' + errorText(res.error), 'error');
+      return;
+    }
+    const back = await waitForEngineBack(25000);
+    state.restarting = false;
+    if (back) {
+      connectSSE();
+      await loadStatus();
+      await loadSettings();
+      await loadTemplates();
+      if (state.activeTab === 'settings') renderSettings();
+      const feedLabel = (state.status && state.status.active && state.status.active.feed) || '-';
+      showToast('Engine restarted. Active feed: ' + feedLabel + '.', 'ok');
+    } else {
+      updateFeedRestartChrome();
+      showToast('Engine did not answer within 25s. Check the terminal window.', 'warn');
+    }
   }
 
   // ------------------------------------------------------- Broker & Data tab
@@ -2277,6 +2643,15 @@
       case 'settings-retry':
         await loadSettings();
         break;
+      case 'settings-apply':
+        await applySettings();
+        break;
+      case 'settings-discard':
+        discardSettings();
+        break;
+      case 'engine-restart':
+        confirmRestartEngine();
+        break;
       case 'profile-apply':
         await saveCommissionOverride(false);
         break;
@@ -2443,12 +2818,12 @@
     });
     const settingsBody = $('settings-body');
     if (settingsBody) {
-      settingsBody.addEventListener('change', (event) => {
-        if (event.target && event.target.id === 'settings-template') {
-          const value = event.target.value;
-          applyContextChange((cfg) => { cfg.strategy.template = value; }, 'template ' + value);
-        }
-      });
+      const onSettingField = (event) => {
+        const target = event.target;
+        if (target && target.dataset && target.dataset.settingPath) applySettingField(target);
+      };
+      settingsBody.addEventListener('input', onSettingField);
+      settingsBody.addEventListener('change', onSettingField);
     }
 
     $('sig-filters').addEventListener('submit', (event) => {

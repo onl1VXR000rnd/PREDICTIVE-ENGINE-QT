@@ -9,6 +9,19 @@ comes online, snapshots are stored, and the signal JSON is produced.
 ```powershell
 cd PREDICTIVE-ENGINE-QT
 py -3.13 --version          # must print Python 3.13.3
+py -3.13 SetupPredictiveEngine.py
+```
+
+`SetupPredictiveEngine.py` creates `.venv`, installs `requirements.txt` (and tries
+the optional `MetaTrader5` package on Windows), checks the bundled WebUI assets
+(Tailwind is local at `webui/vendor/tailwind-browser.js`; no npm or CDN), then
+launches `StartPredictiveEngine.py` with `.venv` Python. Useful flags:
+`--skip-install` (launch only), `--no-mt5`, `--no-browser`,
+`--feed auto|fixture|mt5`, `--data-dir`, `--config-dir`.
+
+Manual alternative:
+
+```powershell
 py -3.13 -m venv .venv
 .\.venv\Scripts\python -m pip install --upgrade pip
 .\.venv\Scripts\python -m pip install -r requirements.txt
@@ -20,18 +33,23 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python StartPredictiveEngine.py
 ```
 
+(or rerun `py -3.13 SetupPredictiveEngine.py --skip-install`).
+
 Check:
 
-- Console banner shows the WebUI URL (default `http://127.0.0.1:8000/`).
-- Browser opens the WebUI full-window on a 2560x1440 display (the layout is fixed,
-  minimum width 2400 px; smaller screens scroll horizontally by design).
+- The console prints a dependency preflight table (`[OK]`, `[DIFF]`,
+  `[OPTIONAL]`, `[MISSING]`) for every package in `requirements.txt`; a missing
+  required package stops the start with exit code 2 and the install hint.
+- Console banner shows the WebUI URL `http://127.0.0.1:8089/` (fixed port; if
+  the port is busy the launcher stops with a clear error instead of shifting).
+- Browser opens the WebUI in the default browser.
 - Title bar selects (symbol, timeframe, template) are enabled.
-- Toolbar chips show `ENGINE RUNNING`, `EA OFFLINE`, `FIXTURE`.
+- Toolbar chips show `ENGINE RUNNING`, `EA OFFLINE`, `FIXTURE` or `MT5`.
 
 Health check in another PowerShell window:
 
 ```powershell
-curl.exe http://127.0.0.1:8000/api/v1/health
+curl.exe http://127.0.0.1:8089/api/v1/health
 ```
 
 ## 3. WebUI checks
@@ -46,12 +64,22 @@ curl.exe http://127.0.0.1:8000/api/v1/health
 4. Logs tab: chip `SSE LIVE`; new events appear without refresh.
 5. Title bar: change timeframe to M30 and back to M15; the status bar context
    updates and the change is persisted in `config/settings.yaml`.
+6. Settings tab (editable): change a field such as `risk.risk_pct`; the row is
+   marked `modified` and the counter shows unsaved changes. Press **Apply
+   changes**; a toast confirms and `config/settings.yaml` is updated. Enter an
+   invalid number (or a server-rejected value such as `risk.risk_pct = 999`) and
+   check the inline/banner error; **Discard** restores the saved values. Locked
+   fields (`general.host`, `general.port`) and hidden secrets are disabled.
+7. Settings > General > **Feed & engine restart**: current feed and engine state
+   are shown. Choose `fixture` (or `mt5`) and press **Restart engine**; confirm
+   the dialog and wait for the toast "Engine restarted". The feed chip and panel
+   update. API equivalent:
+   `curl.exe -X POST http://127.0.0.1:8089/api/v1/engine/restart -H "Content-Type: application/json" -d "{\"feed\":\"fixture\"}"`.
 
 ## 4. Allow WebRequest and attach the EA
 
 1. In MT5: **Tools > Options > Expert Advisors > Allow WebRequest for listed URL**
-   and add exactly `http://127.0.0.1:8000` (if the launcher shifted the port, add
-   the printed URL instead).
+   and add exactly `http://127.0.0.1:8089`.
 2. Copy the whole `PES_EA_Connector` folder (including `MQL5_resources/`) to
    `<MT5 data folder>/MQL5/Experts/PES_EA_Connector/`. Open
    `Predictive_Engine_Connector.mq5` in MetaEditor (F4) and compile (F7).
@@ -70,8 +98,8 @@ curl.exe http://127.0.0.1:8000/api/v1/health
 Run in PowerShell (or use the WebUI):
 
 ```powershell
-curl.exe -X POST http://127.0.0.1:8000/api/v1/engine/recompute
-curl.exe http://127.0.0.1:8000/api/v1/status
+curl.exe -X POST http://127.0.0.1:8089/api/v1/engine/recompute
+curl.exe http://127.0.0.1:8089/api/v1/status
 dir data\snapshots\ea\latest.json
 dir data\signals\latest\XAUUSD_M15.json
 ```
@@ -97,15 +125,16 @@ Expected:
 - Requesting a wrong symbol returns HTTP 409 `SYMBOL_MISMATCH`:
 
 ```powershell
-curl.exe "http://127.0.0.1:8000/api/v1/signal?symbol=EURUSD&timeframe=M15"
+curl.exe "http://127.0.0.1:8089/api/v1/signal?symbol=EURUSD&timeframe=M15"
 ```
 
 ## 7. Settings and safety
 
 - `PUT /api/v1/settings` with `risk.risk_pct = 999` returns 422 with
-  `fields: {"risk.risk_pct": ...}`.
-- Changing `general.port` via the API returns 422 (read-only; edit
-  `config/settings.yaml` or pass `--port`).
+  `fields: {"risk.risk_pct": ...}`; the WebUI shows the same error inline and in
+  the banner without losing the draft.
+- Changing `general.port` or `general.host` via the API returns 422 (locked to
+  `127.0.0.1:8089`), and those fields are disabled in the Settings tab.
 - Removing the EA or stopping it: after the heartbeat timeout (15 s) the WebUI
   switches to `EA OFFLINE` and the next signal reports `INSUFFICIENT_DATA`
   (`ea_offline`).
