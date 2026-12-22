@@ -33,14 +33,14 @@ string PeIsoUtc(const datetime t)
 {
    MqlDateTime d;
    TimeToStruct(t, d);
-   return StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ", d.year, d.month, d.day, d.hour, d.min, d.sec);
+   return StringFormat("%04d-%02d-%02dT%02d:%02d:%02dZ", d.year, d.mon, d.day, d.hour, d.min, d.sec);
 }
 
 string PeIsoLocal(const datetime t)
 {
    MqlDateTime d;
    TimeToStruct(t, d);
-   return StringFormat("%04d-%02d-%02dT%02d:%02d:%02d", d.year, d.month, d.day, d.hour, d.min, d.sec);
+   return StringFormat("%04d-%02d-%02dT%02d:%02d:%02d", d.year, d.mon, d.day, d.hour, d.min, d.sec);
 }
 
 ENUM_TIMEFRAMES PeTfFromString(const string tf)
@@ -159,7 +159,7 @@ int PeCreateHandle(PeIndicatorSpec &spec)
    if(kind == "macd")
       return iMACD(_Symbol, tf, spec.fast, spec.slow, spec.signal, PRICE_CLOSE);
    if(kind == "bb" || kind == "bollinger" || kind == "bands")
-      return iBands(_Symbol, tf, spec.period, spec.deviation, 0, PRICE_CLOSE);
+      return iBands(_Symbol, tf, spec.period, 0, spec.deviation, PRICE_CLOSE);
    if(kind == "adx")
       return iADX(_Symbol, tf, spec.period);
    if(kind == "stoch" || kind == "stochastic")
