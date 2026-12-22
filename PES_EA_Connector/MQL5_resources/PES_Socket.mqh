@@ -113,12 +113,12 @@ bool PeSockSendLine(const string line)
 {
    if(g_sockHandle == INVALID_HANDLE)
       return false;
-   char payload[];
+   uchar payload[];
    string text = line + "\n";
    int len = StringToCharArray(text, payload, 0, StringLen(text), CP_UTF8);
    if(len <= 0)
       return false;
-   int sent = SocketSend(g_sockHandle, payload, len);
+   int sent = SocketSend(g_sockHandle, payload, (uint)len);
    return (sent == len);
 }
 
@@ -137,8 +137,8 @@ void PeSockPoll()
       PeSockConnect();
       return;
    }
-   int avail = SocketIsReadable(g_sockHandle);
-   if(avail <= 0)
+   uint avail = SocketIsReadable(g_sockHandle);
+   if(avail == 0)
    {
       //--- keepalive tiap 30 detik; koneksi mati terdeteksi lewat kegagalan kirim
       uint tick = GetTickCount();
@@ -150,7 +150,7 @@ void PeSockPoll()
       }
       return;
    }
-   char data[];
+   uchar data[];
    int read = SocketRead(g_sockHandle, data, avail, 200);
    if(read <= 0)
    {
