@@ -1314,3 +1314,138 @@ def test_signal_overlay_exposes_failed_criteria_for_rejected_report(store):
     assert overlay["direction"] == "UNCERTAIN"
     assert overlay["failed_criteria"][0]["id"] == "oos_samples"
     assert any("REJECTED" in blocker for blocker in overlay["blockers"])
+
+
+def test_meta_overlay_uses_per_bar_probability_when_validated(store):
+    from core.ml_eval import base_feature_names
+    from core.signal_engine import SignalEngine
+
+    store.registry.load()
+    template = store.registry.templates["trend_follow"]
+    bars = _uptrend_bars()
+    bar_close = bars[-1].open_time_utc + timedelta(minutes=15)
+    feature_names = list(base_feature_names(template.features.include_ea_indicators)) + ["candidate_dir"]
+
+    class _FakePipeline:
+        model_id = "meta_fake"
+        implementation = "logistic"
+        calibration_method = "isotonic"
+        feature_importance = {}
+
+        def __init__(self, p: float) -> None:
+            self.p = p
+            self.feature_names = feature_names
+
+        def predict_with_uncertainty(self, X):
+            return np.full((len(X),), self.p), np.full((len(X),), 0.2)
+
+    report = {
+        "verdict": "VALIDATED",
+        "template_version": template.version,
+        "symbol": "XAUUSD",
+        "timeframe": "M15",
+        "ml": {"trained": True, "q_opposite": {"UP": 0.4, "DOWN": 0.5}},
+        "probabilities_for_live": {
+            "UP": {"up": 0.52, "down": 0.30, "neutral": 0.18},
+            "DOWN": {"up": 0.25, "down": 0.60, "neutral": 0.15},
+            "NONE": {"up": 0.40, "down": 0.40, "neutral": 0.20},
+            "base": {"up": 0.40, "down": 0.40, "neutral": 0.20},
+        },
+    }
+    state = {"pipeline": _FakePipeline(0.71)}
+    fake = SimpleNamespace(
+        evaluation=SimpleNamespace(
+            latest=lambda: {"templates": {"trend_follow": report}},
+            load_meta_artifact=lambda template_id: state["pipeline"],
+        ),
+        bar_store=SimpleNamespace(get_bars=lambda symbol, timeframe, limit=1200: list(bars)),
+        model_under_review=lambda template_id: False,
+    )
+
+    def _overlay():
+        return SignalEngine._template_overlay(
+            fake,
+            template=template,
+            symbol="XAUUSD",
+            timeframe="M15",
+            bar_close=bar_close,
+            tf_seconds=900,
+            pip_size=0.01,
+            spread_pips=2.0,
+            settings=store.settings,
+            market_doc=None,
+            theta_dir=0.55,
+        )
+
+    overlay = _overlay()
+    assert overlay["validated"] is True
+    assert overlay["candidate"] == "UP"
+    assert overlay["probability_source"] == "meta_model_per_bar"
+    assert overlay["direction"] == "UP"
+    assert overlay["probability"]["up"] == pytest.approx(0.71)
+    assert sum(overlay["probability"].values()) == pytest.approx(1.0, abs=1e-9)
+    diag = overlay["probability_diagnostics"]
+    assert diag["source"] == "meta_model_per_bar"
+    assert diag["p_meta"] == pytest.approx(0.71)
+    assert diag["passes_theta_dir"] is True
+
+    state["pipeline"] = _FakePipeline(0.42)
+    low = _overlay()
+    assert low["probability_source"] == "meta_model_per_bar"
+    assert low["direction"] == "UNCERTAIN"
+    assert low["probability_diagnostics"]["passes_theta_dir"] is False
+    assert sum(low["probability"].values()) == pytest.approx(1.0, abs=1e-9)
+
+    state["pipeline"] = None
+    fallback = _overlay()
+    assert fallback["probability_source"] == "oos_conditional_frequency"
+    assert fallback["probability_diagnostics"]["meta_skipped_reason"] == "meta_artifact_or_features_unavailable"
+    assert fallback["probability"]["up"] == pytest.approx(0.52)
+
+
+def test_walk_forward_measures_meta_probability_against_theta_dir(store):
+    from core.backtest import run_walk_forward
+    from core.labeling import CostModel
+
+    store.registry.load()
+    template = store.registry.templates["trend_follow"]
+    report = run_walk_forward(
+        bars=_trending_bars(),
+        template=template,
+        backtest_cfg=store.settings.backtest,
+        market_cfg=store.settings.market_state,
+        symbol="XAUUSD",
+        timeframe="M15",
+        pip_size=0.01,
+        cost=CostModel(spread_pips=2.0),
+        generated_utc=ANCHOR_UTC,
+    )
+    check = report["ml"]["probability_check"]
+    assert check["theta_dir"] == pytest.approx(template.decision.theta_dir, abs=1e-4)
+    assert check["n"] >= 0
+    assert 0 <= check["count_at_or_above_theta"] <= check["n"]
+    assert check["can_clear_theta_dir"] == (check["max"] is not None and check["max"] >= check["theta_dir"])
+    if check["n"] > 0:
+        assert check["share_at_or_above_theta"] == pytest.approx(
+            check["count_at_or_above_theta"] / check["n"], abs=1e-4
+        )
+
+
+def test_probability_summary_measures_theta_breach():
+    from core.ml_eval import probability_summary
+
+    hit = probability_summary([0.40, 0.56, 0.61], 0.55)
+    assert hit["n"] == 3
+    assert hit["max"] == pytest.approx(0.61)
+    assert hit["count_at_or_above_theta"] == 2
+    assert hit["share_at_or_above_theta"] == pytest.approx(2 / 3, abs=1e-4)
+    assert hit["can_clear_theta_dir"] is True
+
+    miss = probability_summary([0.30, 0.40, 0.50], 0.55)
+    assert miss["count_at_or_above_theta"] == 0
+    assert miss["can_clear_theta_dir"] is False
+
+    empty = probability_summary([], 0.55)
+    assert empty["n"] == 0
+    assert empty["max"] is None
+    assert empty["can_clear_theta_dir"] is False

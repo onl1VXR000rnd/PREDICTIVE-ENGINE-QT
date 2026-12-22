@@ -130,6 +130,8 @@ def _signal_semantic_errors(doc: dict[str, Any]) -> list[str]:
 
     if (status != "OK" or label in ("BUY", "SELL")) and not doc["reasons"]:
         errors.append("reasons: must not be empty when status != OK or action_label is BUY/SELL")
+    if action == "HOLD" and not doc.get("blockers"):
+        errors.append("blockers: HOLD requires at least one explicit blocker")
 
     timeframe = doc["timeframe"]
     step = timedelta(minutes=tf_minutes(timeframe))

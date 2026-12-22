@@ -59,6 +59,7 @@ from core.ml_eval import (
     evaluate_ml_folds,
     final_pipeline,
     predict_segment_probs,
+    probability_summary,
 )
 from core.features import feature_group_of
 from core.models import (
@@ -1009,6 +1010,7 @@ def run_walk_forward(
         "reason": None,
         "folds": [],
         "calibration_summary": {},
+        "probability_check": {},
         "feature_importance": {},
         "top_reasons": [],
         "features_used": [],
@@ -1028,6 +1030,7 @@ def run_walk_forward(
     ml_pipeline: MetaPipeline | None = None
     ml_feature_names: list[str] = []
     theta_dir = float(template.decision.theta_dir)
+    ml_doc["probability_check"] = probability_summary([], theta_dir)
 
     if ml_enabled and features:
         feature_names = base_feature_names(template.features.include_ea_indicators)
@@ -1158,6 +1161,7 @@ def run_walk_forward(
                     "trained": True,
                     "folds": primary_run["folds"],
                     "calibration_summary": primary_run["calibration_summary"],
+                    "probability_check": primary_run.get("probability_summary") or {},
                     "features_used": primary_feature_names,
                     "features_dropped": sorted(dropped_groups),
                     "ablation": ablation_rows,

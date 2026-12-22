@@ -113,3 +113,58 @@ def test_direction_must_match_probability_side():
 def test_probability_is_copied_numerically():
     d = _derive(probability={"up": 1, "down": 0, "neutral": 0})
     assert d.probability == {"up": 1.0, "down": 0.0, "neutral": 0.0}
+
+
+def test_decision_blockers_distinguish_hold_causes():
+    base = dict(
+        status="OK",
+        trend_regime="BULLISH",
+        direction="UP",
+        probability=PROB_UP,
+        confidence=0.6,
+        ev_net_pips=4.0,
+        risk_layer_allow=True,
+        theta_dir=0.55,
+    )
+
+    ok = derive_decision(**base)
+    assert ok.action == "BUY"
+    assert ok.blockers == []
+
+    prob_low = derive_decision(**{**base, "probability": {"up": 0.55 - 1e-6, "down": 0.30, "neutral": 0.15}})
+    assert prob_low.action == "HOLD"
+    assert [b["code"] for b in prob_low.blockers] == ["prob_below_theta"]
+
+    at_threshold = derive_decision(**{**base, "probability": {"up": 0.55, "down": 0.30, "neutral": 0.15}})
+    assert at_threshold.action == "BUY"
+
+    ev_zero = derive_decision(**{**base, "ev_net_pips": 0.0})
+    assert ev_zero.action == "HOLD"
+    assert [b["code"] for b in ev_zero.blockers] == ["ev_net_not_positive"]
+
+    ev_missing = derive_decision(**{**base, "ev_net_pips": None})
+    assert ev_missing.action == "HOLD"
+    assert [b["code"] for b in ev_missing.blockers] == ["ev_net_missing"]
+
+    risk = derive_decision(**{**base, "risk_layer_allow": False})
+    assert risk.action == "BUY"
+    assert risk.gate == "WAIT"
+    assert [b["code"] for b in risk.blockers] == ["risk_denied"]
+
+    stale = derive_decision(**{**base, "status": "INSUFFICIENT_DATA", "stale_bar": True})
+    assert stale.action == "HOLD"
+    stale_codes = [b["code"] for b in stale.blockers]
+    assert "stale_bar" in stale_codes
+    assert "status_insufficient_data" in stale_codes
+
+    verdict = derive_decision(
+        **base,
+        verdict_blocked=True,
+        verdict_message="Release-gate verdict is REJECTED; template is not validated.",
+    )
+    assert verdict.action == "HOLD"
+    assert [b["code"] for b in verdict.blockers] == ["verdict"]
+
+    uncertain = derive_decision(**{**base, "direction": "UNCERTAIN"})
+    assert uncertain.action == "HOLD"
+    assert "direction_uncertain" in [b["code"] for b in uncertain.blockers]

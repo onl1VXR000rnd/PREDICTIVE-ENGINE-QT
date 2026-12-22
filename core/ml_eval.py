@@ -186,6 +186,39 @@ def predict_segment_probs(
     return prob_by_index, raws, cals, ys
 
 
+def probability_summary(cal_probs: Sequence[float], theta_dir: float) -> dict[str, Any]:
+    """Measure whether calibrated per-bar probabilities can clear theta_dir."""
+
+    ordered = sorted(float(p) for p in cal_probs)
+    if not ordered:
+        return {
+            "theta_dir": round(float(theta_dir), 4),
+            "n": 0,
+            "max": None,
+            "p90": None,
+            "p95": None,
+            "count_at_or_above_theta": 0,
+            "share_at_or_above_theta": 0.0,
+            "can_clear_theta_dir": False,
+        }
+
+    def _quantile(q: float) -> float:
+        index = int(round(q * (len(ordered) - 1)))
+        return ordered[max(0, min(len(ordered) - 1, index))]
+
+    above = sum(1 for p in ordered if p >= theta_dir)
+    return {
+        "theta_dir": round(float(theta_dir), 4),
+        "n": len(ordered),
+        "max": round(ordered[-1], 4),
+        "p90": round(_quantile(0.90), 4),
+        "p95": round(_quantile(0.95), 4),
+        "count_at_or_above_theta": above,
+        "share_at_or_above_theta": round(above / len(ordered), 4),
+        "can_clear_theta_dir": bool(ordered[-1] >= theta_dir),
+    }
+
+
 def evaluate_ml_folds(
     *,
     folds: Sequence[Any],
@@ -303,6 +336,7 @@ def evaluate_ml_folds(
             "reliability_raw": raw_metrics["reliability"],
             "reliability_calibrated": cal_metrics["reliability"],
         }
+    probability_summary_doc = probability_summary(cal_cal, theta_dir) if cal_cal else {}
     return {
         "samples": samples,
         "trades": trades,
@@ -310,6 +344,7 @@ def evaluate_ml_folds(
         "folds": fold_docs,
         "trained_folds": trained_folds,
         "calibration_summary": calibration_summary,
+        "probability_summary": probability_summary_doc,
         "cal_raw": cal_raw,
         "cal_cal": cal_cal,
         "cal_y": cal_y,

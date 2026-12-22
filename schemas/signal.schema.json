@@ -10,7 +10,7 @@
     "as_of_bar_open_utc", "as_of_bar_close_utc", "broker_time", "generated_utc",
     "horizon_bars", "horizon_minutes", "expires_at_utc", "preset",
     "status", "status_reasons", "trend_regime", "direction", "probability", "confidence",
-    "action", "action_label", "gate", "expected_move", "ev_net", "p_tp_before_sl",
+    "action", "action_label", "gate", "blockers", "expected_move", "ev_net", "p_tp_before_sl",
     "volatility", "regime", "trend", "risk", "data_quality", "reasons", "data_hash",
     "diagnostics"
   ],
@@ -63,6 +63,18 @@
     "action": { "enum": ["BUY", "SELL", "HOLD"] },
     "action_label": { "enum": ["BUY", "SELL", "HOLD", "WAIT_THROTTLE", "MARKET_CLOSED", "INSUFFICIENT_DATA"] },
     "gate": { "enum": ["LONG", "SHORT", "WAIT"] },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "message"],
+        "properties": {
+          "code": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+          "message": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
     "expected_move": {
       "type": "object",
       "additionalProperties": false,
@@ -186,7 +198,32 @@
           "properties": {
             "latency_ms": { "type": "number", "minimum": 0 },
             "features_version": { "type": "string" },
-            "notes": { "type": "array", "items": { "type": "string" } }
+            "notes": { "type": "array", "items": { "type": "string" } },
+            "probability": {
+              "oneOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["source", "theta_dir", "p_meta", "p_fav", "passes_theta_dir"],
+                  "properties": {
+                    "source": {
+                      "enum": [
+                        "meta_model_per_bar",
+                        "oos_conditional_frequency",
+                        "base_rate",
+                        "fallback_base_rate"
+                      ]
+                    },
+                    "theta_dir": { "type": "number" },
+                    "p_meta": { "type": ["number", "null"] },
+                    "p_fav": { "type": ["number", "null"] },
+                    "passes_theta_dir": { "type": "boolean" },
+                    "meta_skipped_reason": { "type": ["string", "null"] }
+                  }
+                }
+              ]
+            }
           }
         }
       ]

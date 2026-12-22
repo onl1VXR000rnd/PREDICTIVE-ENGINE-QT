@@ -54,6 +54,28 @@ PHASE3_FEATURES_VERSION = "1.1.0-p3"
 VALIDATED_BASELINES = ("trend_follow", "mean_reversion", "breakout")
 
 
+def _round_probs(probs: Mapping[str, Any]) -> dict[str, float]:
+    """Normalize up/down/neutral to 4 decimals so the sum is exactly 1.0."""
+
+    vals: dict[str, float] = {}
+    for key in ("up", "down", "neutral"):
+        try:
+            vals[key] = max(0.0, float(probs.get(key, 0.0)))
+        except (TypeError, ValueError):
+            vals[key] = 0.0
+    total = sum(vals.values())
+    if total <= 0.0:
+        vals = {"up": 0.5, "down": 0.5, "neutral": 0.0}
+        total = 1.0
+    scaled = {key: value / total for key, value in vals.items()}
+    rounded = {key: round(value, 4) for key, value in scaled.items()}
+    residual = round(1.0 - sum(rounded.values()), 4)
+    if residual:
+        anchor = max(rounded, key=lambda key: rounded[key])
+        rounded[anchor] = round(rounded[anchor] + residual, 4)
+    return rounded
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -880,6 +902,7 @@ class SignalEngine:
         market_doc: dict[str, Any] | None,
         snapshot: dict[str, Any] | None,
         settings: Any,
+        theta_dir: float | None = None,
     ) -> dict[str, Any] | None:
         """Apply the validated meta-label artifact to the live candidate (Phase 4)."""
 
@@ -936,8 +959,10 @@ class SignalEngine:
             probs = {"up": p_meta, "down": (1.0 - p_meta) * q_opp, "neutral": (1.0 - p_meta) * (1.0 - q_opp)}
         else:
             probs = {"up": (1.0 - p_meta) * q_opp, "down": p_meta, "neutral": (1.0 - p_meta) * (1.0 - q_opp)}
-        theta = float(template.decision.theta_dir)
-        direction = candidate if p_meta >= theta else "UNCERTAIN"
+        theta = float(theta_dir) if theta_dir is not None else float(template.decision.theta_dir)
+        rounded_probs = _round_probs(probs)
+        p_dir = rounded_probs["up" if candidate == "UP" else "down"]
+        direction = candidate if p_dir >= theta else "UNCERTAIN"
         try:
             importance = pipeline.feature_importance
             top = top_feature_reasons(importance, limit=2)
@@ -953,8 +978,11 @@ class SignalEngine:
             "p_meta": round(p_meta, 4),
             "sigma": round(sigma, 4),
             "confidence": round(confidence_from_sigma(sigma), 4),
-            "probability": {k: round(float(v), 4) for k, v in probs.items()},
+            "probability": rounded_probs,
             "direction": direction,
+            "theta_dir": round(theta, 4),
+            "passes_theta_dir": bool(p_dir >= theta),
+            "probability_source": "meta_model_per_bar",
             "top_reasons": top,
             "feature_importance": importance_doc,
             "features_version": FEATURES_VERSION,
@@ -973,9 +1001,11 @@ class SignalEngine:
         settings: Any,
         market_doc: dict[str, Any] | None,
         snapshot: dict[str, Any] | None = None,
+        theta_dir: float | None = None,
     ) -> dict[str, Any]:
         """Baseline+probability overlay; falls back to vol_regime_only unless VALIDATED."""
 
+        effective_theta = float(theta_dir) if theta_dir is not None else float(template.decision.theta_dir)
         overlay: dict[str, Any] = {
             "validated": False,
             "verdict": "NOT_EVALUATED",
@@ -989,6 +1019,15 @@ class SignalEngine:
             "expected_move": {"pips": 0.0, "atr_ratio": 0.0},
             "model_id": PHASE0_MODEL_ID,
             "model_version": PHASE0_MODEL_VERSION,
+            "probability_source": "fallback_base_rate",
+            "probability_diagnostics": {
+                "source": "fallback_base_rate",
+                "theta_dir": round(effective_theta, 4),
+                "p_meta": None,
+                "p_fav": None,
+                "passes_theta_dir": False,
+                "meta_skipped_reason": None,
+            },
         }
         latest = self.evaluation.latest()
         report = (latest.get("templates") or {}).get(template.id) if isinstance(latest, dict) else None
@@ -1044,6 +1083,7 @@ class SignalEngine:
         history = self.bar_store.get_bars(symbol, timeframe, limit=1200)
         bars = [b for b in history if b.open_time_utc + timedelta(seconds=tf_seconds) <= bar_close]
         if len(bars) < 20:
+            overlay["blockers"] = [f"only {len(bars)} closed bars available (need 20)"]
             return overlay
         candidates = baseline_directions(template, bars, settings.market_state, pip_size=pip_size)
         candidate = candidates[-1]
@@ -1073,15 +1113,7 @@ class SignalEngine:
                 neutral = max(0.0, float(probs_doc.get("neutral", 1.0 / 3.0)))
             except (TypeError, ValueError):
                 up = down = neutral = 1.0 / 3.0
-            total = up + down + neutral
-            if total <= 0:
-                up = down = neutral = 1.0 / 3.0
-                total = 1.0
-            probs = {
-                "up": round(up / total, 4),
-                "down": round(down / total, 4),
-                "neutral": round(neutral / total, 4),
-            }
+            probs = _round_probs({"up": up, "down": down, "neutral": neutral})
             direction = candidate
             confidence_value = max(probs["up"], probs["down"])
             ml_info = SignalEngine._meta_overlay(
@@ -1095,16 +1127,35 @@ class SignalEngine:
                 market_doc=market_doc,
                 snapshot=snapshot,
                 settings=settings,
+                theta_dir=effective_theta,
             )
+            meta_skipped_reason: str | None = None
+            probability_source = "oos_conditional_frequency"
             if ml_info is not None:
                 probs = dict(ml_info["probability"])
                 direction = str(ml_info["direction"])
                 confidence_value = float(ml_info["confidence"])
+                probability_source = str(ml_info.get("probability_source") or "meta_model_per_bar")
                 overlay["model_id"] = str(ml_info["model_id"])
                 overlay["model_version"] = str(ml_info["model_version"])
                 overlay["ml"] = ml_info
+            else:
+                ml_block = report.get("ml") if isinstance(report.get("ml"), dict) else {}
+                if not ml_block.get("trained"):
+                    meta_skipped_reason = "ml_not_trained"
+                else:
+                    meta_skipped_reason = "meta_artifact_or_features_unavailable"
             p_fav = probs["up"] if candidate == "UP" else probs["down"]
             p_adv = probs["down"] if candidate == "UP" else probs["up"]
+            overlay["probability_source"] = probability_source
+            overlay["probability_diagnostics"] = {
+                "source": probability_source,
+                "theta_dir": round(effective_theta, 4),
+                "p_meta": (float(ml_info["p_meta"]) if ml_info is not None else None),
+                "p_fav": round(p_fav, 4),
+                "passes_theta_dir": bool(p_fav >= effective_theta),
+                "meta_skipped_reason": meta_skipped_reason,
+            }
             tp_pips = float(template.labeling.k_tp) * atr_pips
             sl_pips = float(template.labeling.k_sl) * atr_pips
             gross = p_fav * tp_pips - p_adv * sl_pips
@@ -1151,13 +1202,15 @@ class SignalEngine:
                 neutral = max(0.0, float(base.get("neutral", 0.0)))
             except (TypeError, ValueError):
                 up, down, neutral = 0.5, 0.5, 0.0
-            total = up + down + neutral
-            if total <= 0:
-                up, down, neutral, total = 0.5, 0.5, 0.0, 1.0
-            overlay["probability"] = {
-                "up": round(up / total, 4),
-                "down": round(down / total, 4),
-                "neutral": round(neutral / total, 4),
+            overlay["probability"] = _round_probs({"up": up, "down": down, "neutral": neutral})
+            overlay["probability_source"] = "base_rate"
+            overlay["probability_diagnostics"] = {
+                "source": "base_rate",
+                "theta_dir": round(effective_theta, 4),
+                "p_meta": None,
+                "p_fav": None,
+                "passes_theta_dir": False,
+                "meta_skipped_reason": None,
             }
         return overlay
 
@@ -1504,6 +1557,7 @@ class SignalEngine:
                     settings=settings,
                     market_doc=market_doc,
                     snapshot=snapshot,
+                    theta_dir=decision_cfg.theta_dir,
                 )
             probability = dict(overlay["probability"])
             confidence = float(overlay["confidence"])
@@ -1541,6 +1595,13 @@ class SignalEngine:
                     )
             risk_doc = risk_assessment.risk if risk_assessment is not None else None
             risk_layer_allow = bool(risk_assessment and risk_assessment.allowed and risk_doc is not None)
+            verdict_message = None
+            if status == "OK" and not overlay.get("validated"):
+                overlay_detail = "; ".join(str(b) for b in (overlay.get("blockers") or []))
+                verdict_message = (
+                    f"Release-gate verdict is {overlay.get('verdict')}; template is not validated."
+                    + (f" {overlay_detail}." if overlay_detail else "")
+                )
             decision = derive_decision(
                 status=status,
                 trend_regime=trend_regime,
@@ -1551,7 +1612,19 @@ class SignalEngine:
                 risk_layer_allow=risk_layer_allow,
                 theta_dir=decision_cfg.theta_dir,
                 theta_ev_pips=decision_cfg.theta_ev_pips,
+                candidate=(overlay.get("candidate") if status == "OK" else None),
+                stale_bar=("stale_bar" in missing),
+                verdict_blocked=bool(status == "OK" and not overlay.get("validated")),
+                verdict_message=verdict_message,
             )
+            prob_diag = overlay.get("probability_diagnostics") or {
+                "source": "fallback_base_rate",
+                "theta_dir": round(float(decision_cfg.theta_dir), 4),
+                "p_meta": None,
+                "p_fav": None,
+                "passes_theta_dir": False,
+                "meta_skipped_reason": None,
+            }
 
             if status == "OK":
                 if overlay["validated"]:
@@ -1594,7 +1667,8 @@ class SignalEngine:
                         f"Meta-label {ml_info.get('implementation')} model {ml_info.get('model_id')} "
                         f"({ml_info.get('calibration')} calibration): p_meta={ml_info.get('p_meta')}, "
                         f"sigma={ml_info.get('sigma')}, confidence={ml_info.get('confidence')}; "
-                        f"direction {ml_info.get('direction')} at theta_dir={template.decision.theta_dir}."
+                        f"direction {ml_info.get('direction')} at theta_dir={ml_info.get('theta_dir', template.decision.theta_dir)} "
+                        f"({'passes' if ml_info.get('passes_theta_dir') else 'below'} theta_dir)."
                     )
                     for extra in (ml_info.get("top_reasons") or []):
                         reasons.append(f"Meta-label driver: {extra}")
@@ -1691,6 +1765,7 @@ class SignalEngine:
                 "action": decision.action,
                 "action_label": decision.action_label,
                 "gate": decision.gate,
+                "blockers": [dict(b) for b in decision.blockers],
                 "expected_move": dict(overlay["expected_move"]),
                 "ev_net": copy.deepcopy(overlay["ev_net"]),
                 "p_tp_before_sl": overlay["p_tp_before_sl"],
@@ -1704,6 +1779,7 @@ class SignalEngine:
                 "diagnostics": {
                     "latency_ms": latency_ms,
                     "features_version": PHASE3_FEATURES_VERSION,
+                    "probability": prob_diag,
                     "notes": [
                         "phase_3_l2_fast_cutter",
                         "phase_5_l4_l5_risk",

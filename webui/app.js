@@ -605,6 +605,11 @@
       badge('DIR ' + sig.direction, DIR_CLASS[sig.direction]) +
       badge('TREND ' + sig.trend_regime, TREND_CLASS[sig.trend_regime]) +
       badge('STATUS ' + sig.status, STATUS_CLASS[sig.status]) + '</div>';
+    const sigBlockers = Array.isArray(sig.blockers) ? sig.blockers : [];
+    if (sigBlockers.length) {
+      html += '<ul class="status-reasons">' + sigBlockers.map((b) =>
+        '<li><strong>' + escapeHtml(b.code) + '</strong> &mdash; ' + escapeHtml(b.message) + '</li>').join('') + '</ul>';
+    }
     html += '<div class="prob-bars">' +
       probRow('UP', pUp, 'up', true) +
       probRow('DOWN', pDn, 'down', true) +
@@ -1090,6 +1095,11 @@
         html += '<p class="block-title">Status reasons</p><ul class="status-reasons">' +
           sig.status_reasons.map((r) => '<li>' + escapeHtml(r) + '</li>').join('') + '</ul>';
       }
+      const blockers = Array.isArray(sig.blockers) ? sig.blockers : [];
+      if (blockers.length) {
+        html += '<p class="block-title" style="margin-top:var(--sp-3)">Blockers</p><ul class="status-reasons">' +
+          blockers.map((b) => '<li><strong>' + escapeHtml(b.code) + '</strong> &mdash; ' + escapeHtml(b.message) + '</li>').join('') + '</ul>';
+      }
       html += '<p class="block-title" style="margin-top:var(--sp-3)">Decision reasons</p>';
       if (Array.isArray(sig.reasons) && sig.reasons.length) {
         html += '<ul class="reasons-list">' + sig.reasons.map((r) => '<li>' + escapeHtml(r) + '</li>').join('') + '</ul>';
@@ -1097,9 +1107,16 @@
         html += '<div class="planned-note">No reasons recorded.</div>';
       }
       const diag = sig.diagnostics || {};
+      const pdiag = diag.probability || {};
       html += '<p class="block-title" style="margin-top:var(--sp-3)">Diagnostics</p>' + kvRows([
         ['features_version', diag.features_version || 'n/a'],
         ['latency_ms', diag.latency_ms !== undefined ? String(diag.latency_ms) : 'n/a'],
+        ['probability_source', pdiag.source || 'n/a'],
+        ['theta_dir', pdiag.theta_dir !== undefined ? String(pdiag.theta_dir) : 'n/a'],
+        ['p_meta / p_fav', (pdiag.p_meta !== null && pdiag.p_meta !== undefined ? fmtNum(pdiag.p_meta, 4) : 'n/a') +
+          ' / ' + (pdiag.p_fav !== null && pdiag.p_fav !== undefined ? fmtNum(pdiag.p_fav, 4) : 'n/a')],
+        ['passes_theta_dir', pdiag.passes_theta_dir === undefined ? 'n/a' : (pdiag.passes_theta_dir ? 'yes' : 'no')],
+        ['meta_skipped_reason', pdiag.meta_skipped_reason || 'none'],
         ['notes', Array.isArray(diag.notes) ? diag.notes.join(', ') : 'none'],
       ]);
       el.innerHTML = html;
@@ -1126,9 +1143,13 @@
       ['action_label', sig.action_label],
       ['action', sig.action],
       ['gate', sig.gate],
+      ['blockers', Array.isArray(sig.blockers) && sig.blockers.length
+        ? sig.blockers.map((b) => b.code).join(', ')
+        : 'none'],
       ['direction', sig.direction],
       ['trend_regime', sig.trend_regime],
       ['probability', 'up ' + fmtNum(prob.up, 3) + ' / down ' + fmtNum(prob.down, 3) + ' / neutral ' + fmtNum(prob.neutral, 3)],
+      ['probability source', ((sig.diagnostics || {}).probability || {}).source || 'n/a'],
       ['confidence', fmtPct(sig.confidence)],
       ['horizon', sig.horizon_bars + ' bars (' + sig.horizon_minutes + ' min)'],
       ['preset', (preset.template_id || '-') + '@' + (preset.template_version || '-') + ' / ' + (preset.model_id || '-') + '@' + (preset.model_version || '-')],
@@ -2219,6 +2240,7 @@
           if (ml.enabled || ml.trained) {
             const cs = ml.calibration_summary || {};
             const vs = ml.vs_baseline || {};
+            const pc = ml.probability_check || {};
             const numTxt = (v, digits) => (v === null || v === undefined ? '-' : fmtNum(v, digits));
             html += '<p class="block-title">Meta-label ML &amp; calibration</p>';
             html += kvRows([
@@ -2228,6 +2250,11 @@
               ['Calibration samples', cs.n !== undefined ? String(cs.n) : '-'],
               ['ECE raw -> calibrated', numTxt(cs.ece_raw, 4) + ' -> ' + numTxt(cs.ece_calibrated, 4)],
               ['Brier raw -> calibrated', numTxt(cs.brier_raw, 4) + ' -> ' + numTxt(cs.brier_calibrated, 4)],
+              ['Meta p vs theta_dir', pc.n !== undefined
+                ? ('max ' + numTxt(pc.max, 4) + ' / p90 ' + numTxt(pc.p90, 4) + ' / >= theta ' +
+                  fmtPct(pc.share_at_or_above_theta || 0) + ' (n=' + pc.n + ', ' +
+                  (pc.can_clear_theta_dir ? 'can clear' : 'never clears') + ' theta_dir=' + numTxt(pc.theta_dir, 2) + ')')
+                : '-'],
               ['Features used / dropped', String((ml.features_used || []).length) + ' / ' + ((ml.features_dropped || []).join(', ') || 'none')],
               ['Beats baseline', (vs.beats_baseline ? 'yes' : (vs.beats_baseline === false ? 'no' : '-')) +
                 ' (dBrier ' + numTxt(vs.delta_brier, 4) + ', dPF ' + numTxt(vs.delta_pf, 3) + ')'],

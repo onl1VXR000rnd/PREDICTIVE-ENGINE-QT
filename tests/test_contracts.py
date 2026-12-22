@@ -143,3 +143,26 @@ def test_broker_profile_contract():
     bad["symbol"]["sessions_source"] = "manual"
     with pytest.raises(ContractError):
         validate_document("broker_profile", bad)
+
+
+def test_signal_exposes_blockers_and_probability_diagnostics(ok_signal):
+    assert ok_signal["blockers"]
+    assert all(set(b.keys()) == {"code", "message"} for b in ok_signal["blockers"])
+    prob_diag = ok_signal["diagnostics"]["probability"]
+    assert prob_diag["source"] in (
+        "meta_model_per_bar",
+        "oos_conditional_frequency",
+        "base_rate",
+        "fallback_base_rate",
+    )
+    assert "theta_dir" in prob_diag
+    assert isinstance(prob_diag["passes_theta_dir"], bool)
+    validate_document("signal", ok_signal)
+
+
+def test_signal_contract_requires_blockers_for_hold(ok_signal):
+    doc = copy.deepcopy(ok_signal)
+    doc["blockers"] = []
+    with pytest.raises(ContractError) as exc:
+        validate_document("signal", doc)
+    assert any("blockers" in error for error in exc.value.errors)
