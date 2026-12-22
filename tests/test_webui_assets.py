@@ -144,3 +144,21 @@ def test_phase3_webui_walk_forward_assets():
         assert marker in app_js, marker
     for marker in (".panel-actions", ".wf-equity"):
         assert marker in styles, marker
+
+
+def test_phase3_diagnostics_panel_control_section_and_optional_toggle():
+    index_html = (WEBUI / "index.html").read_text(encoding="utf-8")
+    app_js = (WEBUI / "app.js").read_text(encoding="utf-8")
+    styles = (WEBUI / "styles.css").read_text(encoding="utf-8")
+    assert 'id="ov-diagnostics"' in index_html
+    assert 'data-settings-section="control"' in index_html
+    for marker in (
+        "renderDiagnostics",
+        "toggle-optional-sources",
+        "showOptionalSources",
+        "market_data.mt5_reconnect_interval_seconds",
+        "Engine Control",
+    ):
+        assert marker in app_js, marker
+    for marker in (".diag-list", ".diag-item", ".settings-toggle-row"):
+        assert marker in styles, marker

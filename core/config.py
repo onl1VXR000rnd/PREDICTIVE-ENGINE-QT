@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator, model_validator
 
 from core import HOST, PORT
 
@@ -174,10 +174,19 @@ class EaSettings(BaseModel):
     timeout_seconds: int = Field(default=15, ge=3, le=300)
     snapshot_interval_seconds: int = Field(default=60, ge=10, le=3600)
     request_snapshot: bool = False
-    socket_enabled: bool = True
+    use_socket: bool = True
     socket_host: Literal["127.0.0.1"] = "127.0.0.1"
     socket_port: int = Field(default=8090, ge=1024, le=65535)
-    command_ttl_seconds: int = Field(default=15, ge=5, le=600)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_socket_enabled(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "socket_enabled" in data:
+            payload = dict(data)
+            legacy = payload.pop("socket_enabled")
+            payload.setdefault("use_socket", legacy)
+            return payload
+        return data
 
     @field_validator("timeout_seconds")
     @classmethod
@@ -228,9 +237,17 @@ class OsintSettings(BaseModel):
 class MarketDataSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    auto_reconnect_mt5: bool = True
+    mt5_reconnect_interval_seconds: int = Field(default=30, ge=5, le=600)
     calendar_mt5: CalendarMt5Settings = Field(default_factory=CalendarMt5Settings)
     alpha_vantage: AlphaVantageSettings = Field(default_factory=AlphaVantageSettings)
     osint: OsintSettings = Field(default_factory=OsintSettings)
+
+
+class ControlSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    command_ttl_seconds: int = Field(default=15, ge=5, le=600)
 
 
 class LoggingSettings(BaseModel):
@@ -346,11 +363,29 @@ class Settings(BaseModel):
     decision: DecisionSettings = Field(default_factory=DecisionSettings)
     risk: RiskSettings = Field(default_factory=RiskSettings)
     ea: EaSettings = Field(default_factory=EaSettings)
+    control: ControlSettings = Field(default_factory=ControlSettings)
     market_data: MarketDataSettings = Field(default_factory=MarketDataSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     market_state: MarketStateSettings = Field(default_factory=MarketStateSettings)
     backtest: BacktestSettings = Field(default_factory=BacktestSettings)
     forward: ForwardSettings = Field(default_factory=ForwardSettings)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_command_ttl(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        ea = data.get("ea")
+        if not isinstance(ea, dict) or "command_ttl_seconds" not in ea:
+            return data
+        payload = dict(data)
+        ea_copy = dict(ea)
+        legacy = ea_copy.pop("command_ttl_seconds")
+        payload["ea"] = ea_copy
+        control = dict(payload.get("control") or {})
+        control.setdefault("command_ttl_seconds", legacy)
+        payload["control"] = control
+        return payload
 
 
 class BaselineSpec(BaseModel):

@@ -26,7 +26,7 @@ def no_socket_config(config_dir):
 
     settings_path = Path(config_dir) / "settings.yaml"
     text = settings_path.read_text(encoding="utf-8")
-    settings_path.write_text(text.replace("socket_enabled: false", "socket_enabled: false"), encoding="utf-8")
+    settings_path.write_text(text.replace("use_socket: false", "use_socket: false"), encoding="utf-8")
     return config_dir
 
 

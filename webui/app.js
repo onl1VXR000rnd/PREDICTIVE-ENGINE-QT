@@ -118,6 +118,7 @@
     settingsDirty: {},
     settingsFieldErrors: {},
     settingsSaving: false,
+    showOptionalSources: false,
     restarting: false,
     templates: null,
     templatesError: null,
@@ -528,6 +529,7 @@
     renderMarket();
     renderQuality();
     renderRisk();
+    renderDiagnostics();
     renderRecent();
     renderOverviewEvents();
     const active = (state.status && state.status.active) || {};
@@ -780,6 +782,34 @@
       return;
     }
     el.innerHTML = errorBanner + gateListHtml(dq, st && st.status) + historyQualityHtml(st);
+  }
+
+  function renderDiagnostics() {
+    const el = $('ov-diagnostics');
+    const meta = $('ov-diagnostics-meta');
+    if (!el) return;
+    const st = state.status;
+    if (!st) {
+      if (meta) meta.textContent = '-';
+      el.innerHTML = skeleton(2);
+      return;
+    }
+    const items = Array.isArray(st.diagnostics) ? st.diagnostics : [];
+    if (meta) meta.textContent = items.length ? items.length + ' item' + (items.length === 1 ? '' : 's') : 'No issues';
+    if (!items.length) {
+      el.innerHTML = stateBox('All clear', 'No known problems detected for the active context.');
+      return;
+    }
+    el.innerHTML = '<ul class="diag-list">' + items.map((it) => {
+      const sev = String(it.severity || 'INFO').toLowerCase();
+      return '<li class="diag-item sev-' + escapeHtml(sev) + '">' +
+        '<span class="diag-sev">' + escapeHtml(String(it.severity || 'INFO')) + '</span>' +
+        '<div class="diag-body">' +
+        '<div class="diag-title">' + escapeHtml(String(it.title || '')) + '</div>' +
+        (it.detail ? '<div class="diag-detail">' + escapeHtml(String(it.detail)) + '</div>' : '') +
+        (it.fix ? '<div class="diag-fix">Fix: ' + escapeHtml(String(it.fix)) + '</div>' : '') +
+        '</div></li>';
+    }).join('') + '</ul>';
   }
 
   function gateListHtml(dq, sigStatus) {
@@ -1143,13 +1173,18 @@
     },
     market_data: {
       title: 'Market Data Sources',
-      desc: 'Optional market context sources (MT5 calendar, Alpha Vantage, OSINT). All sources are disabled by default.',
+      desc: 'MT5 auto-reconnect works without a restart. Optional external sources (MT5 calendar, Alpha Vantage, OSINT) are disabled by default.',
       keys: ['market_data'],
     },
     ea: {
       title: 'EA Connector',
-      desc: 'Heartbeat timeout, snapshot cadence and the transient snapshot request flag for the single EA Connector.',
+      desc: 'Heartbeat timeout, snapshot cadence, control socket and the transient snapshot request flag for the EA Connector.',
       keys: ['ea'],
+    },
+    control: {
+      title: 'Engine Control',
+      desc: 'Control command queue settings for the read-only EA control channel (sync_context, recompute, ping).',
+      keys: ['control'],
     },
     logging: {
       title: 'Logging',
@@ -1467,11 +1502,20 @@
       '<span class="settings-dirty-count" id="settings-dirty-count">No unsaved changes</span></div>';
     if (state.settingsError) html += settingsErrorBanner();
     if (section.keys.indexOf('general') >= 0) html += feedRestartHtml();
+    const corePaths = ['market_data.auto_reconnect_mt5', 'market_data.mt5_reconnect_interval_seconds'];
+    const hideOptionalSources = section.keys.indexOf('market_data') >= 0 && !state.showOptionalSources;
+    if (section.keys.indexOf('market_data') >= 0) {
+      html += '<div class="settings-toggle-row">' +
+        '<button class="btn" type="button" data-action="toggle-optional-sources">' +
+        (state.showOptionalSources ? 'Hide optional external sources' : 'Show optional external sources') + '</button>' +
+        '<span class="settings-hint">Optional sources are off by default.</span></div>';
+    }
     const rowsHtml = [];
     section.keys.forEach((k) => {
       const src = state.settingsDraft[k] !== undefined ? state.settingsDraft[k] : state.settings[k];
       if (src && typeof src === 'object') {
         flattenSettingPaths(src, k, []).forEach((pair) => {
+          if (hideOptionalSources && corePaths.indexOf(pair[0]) < 0) return;
           if (SETTING_SPECIAL_PATHS.indexOf(pair[0]) >= 0) {
             rowsHtml.push(templateSelectHtml(pair[0], pair[1]));
           } else {
@@ -2617,6 +2661,10 @@
       }
       case 'recompute':
         await runRecompute();
+        break;
+      case 'toggle-optional-sources':
+        state.showOptionalSources = !state.showOptionalSources;
+        renderSettings();
         break;
       case 'export':
         await exportSignal();

@@ -427,3 +427,74 @@ def test_events_stream_closes_cleanly_on_shutdown(tmp_path, store, feed):
             app.state.sse_stop.set()
             rest = list(lines)
             assert any("shutting_down" in line for line in rest)
+
+
+def test_phase3_health_fields_diagnostics_and_request_id(client):
+    r = client.get("/api/v1/health", headers={"X-Request-ID": "req-test-phase3"})
+    assert r.status_code == 200
+    assert r.headers["X-Request-ID"] == "req-test-phase3"
+    body = r.json()
+    for key in (
+        "feed",
+        "mt5_connected",
+        "ea_online",
+        "ea_engine_status",
+        "socket_clients",
+        "last_cycle",
+        "last_error",
+    ):
+        assert key in body, key
+    assert body["feed"] == "fixture"
+    assert body["mt5_connected"] is False
+    assert body["ea_online"] is False
+    assert body["ea_engine_status"] == "OFFLINE"
+    assert body["socket_clients"] == 0
+    assert body["engine_status"] in ("OK", "DEGRADED", "ERROR")
+
+    auto = client.get("/api/v1/health")
+    assert auto.headers["X-Request-ID"]
+    assert auto.headers["X-Request-ID"] != "req-test-phase3"
+
+    odd = client.get("/api/v1/health", headers={"X-Request-ID": "bad value/<>"})
+    assert odd.headers["X-Request-ID"] != "bad value/<>"
+    assert len(odd.headers["X-Request-ID"]) == 12
+
+    status = client.get("/api/v1/status").json()
+    assert status["health"]["feed"] == "fixture"
+    assert status["health"]["ea_engine_status"] == "OFFLINE"
+    for key in ("feed", "mt5_connected", "ea_online", "ea_engine_status", "socket_clients", "last_cycle", "last_error"):
+        assert key in status["health"], key
+    diagnostics = status["diagnostics"]
+    codes = {item["code"] for item in diagnostics}
+    assert "EA_OFFLINE" in codes
+    assert "FEED_FIXTURE" in codes
+    for item in diagnostics:
+        assert item["severity"] in ("INFO", "WARN", "ERROR")
+        assert item["title"] and item["detail"] and item["fix"]
+
+    bad = client.get("/api/v1/signal?symbol=bad%20symbol")
+    assert bad.status_code == 409
+    assert bad.headers["X-Request-ID"]
+    assert set(bad.json()["error"]) == {"code", "message", "fields"}
+
+
+def test_phase3_settings_control_section_roundtrip(client):
+    payload = client.get("/api/v1/settings").json()["settings"]
+    payload["control"]["command_ttl_seconds"] = 20
+    payload["market_data"]["auto_reconnect_mt5"] = False
+    r = client.put("/api/v1/settings", json=payload)
+    assert r.status_code == 200, r.text
+    updated = r.json()["settings"]
+    assert updated["control"]["command_ttl_seconds"] == 20
+    assert updated["market_data"]["auto_reconnect_mt5"] is False
+    eaconf = client.get("/api/v1/ea/config").json()
+    assert "use_socket" in eaconf and "socket_enabled" in eaconf
+    assert eaconf["use_socket"] == eaconf["socket_enabled"]
+
+
+def test_phase3_diagnostics_ea_online_drops_ea_offline(client):
+    connect_ea(client, symbol="XAUUSD", timeframe="M15")
+    status = client.get("/api/v1/status").json()
+    codes = {item["code"] for item in status["diagnostics"]}
+    assert "EA_OFFLINE" not in codes
+    assert status["health"]["ea_online"] is True

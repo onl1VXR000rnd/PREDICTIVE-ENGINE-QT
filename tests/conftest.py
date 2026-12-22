@@ -157,7 +157,7 @@ def config_dir(tmp_path):
     shutil.copytree(REPO_ROOT / "config", dst)
     settings_path = dst / "settings.yaml"
     text = settings_path.read_text(encoding="utf-8")
-    settings_path.write_text(text.replace("socket_enabled: true", "socket_enabled: false"), encoding="utf-8")
+    settings_path.write_text(text.replace("use_socket: true", "use_socket: false"), encoding="utf-8")
     return dst
 
 

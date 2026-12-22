@@ -266,6 +266,7 @@ def main(argv: list[str] | None = None) -> int:
     first_run = True
     while True:
         restart_state["requested"] = False
+        want_reconnect = feed_kind != "fixture"
         try:
             feed, feed_note = build_feed(feed_kind, store.settings)
         except RuntimeError as exc:
@@ -276,6 +277,9 @@ def main(argv: list[str] | None = None) -> int:
             feed_kind = "fixture"
             feed, feed_note = build_feed("fixture", store.settings)
 
+        reconnect_provider = (
+            (lambda: build_feed("mt5", store.settings)[0]) if want_reconnect else None
+        )
         app = create_app(
             store=store,
             feed=feed,
@@ -283,6 +287,7 @@ def main(argv: list[str] | None = None) -> int:
             clock=utc_now,
             shutdown_callback=request_shutdown,
             restart_callback=request_restart,
+            feed_reconnect=reconnect_provider,
         )
 
         log_level = store.settings.general.log_level.lower()

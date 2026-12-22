@@ -650,10 +650,48 @@ button, input, select, textarea { font: inherit; color: inherit; }
   grid-column: 3;
   grid-row: 1;
   display: grid;
-  grid-template-rows: minmax(0, 1.9fr) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 0.9fr);
   gap: var(--sp-3);
   min-height: 0;
 }
+
+.diag-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+}
+.diag-item {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  font-size: var(--fs-12);
+  line-height: 1.35;
+}
+.diag-sev {
+  flex: 0 0 auto;
+  font-size: var(--fs-10);
+  letter-spacing: 0.06em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+.diag-item.sev-error .diag-sev { color: #ff8a8a; border-color: #ff8a8a; }
+.diag-item.sev-warn .diag-sev { color: #ffd166; border-color: #ffd166; }
+.diag-item.sev-info .diag-sev { color: #8cc8ff; border-color: #8cc8ff; }
+.diag-title { font-weight: 600; }
+.diag-detail, .diag-fix { color: var(--text-muted); }
+.settings-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 0;
+}
+.settings-hint { color: var(--text-muted); font-size: var(--fs-12); }
 .ov-signals { grid-column: 1 / span 2; grid-row: 2; }
 .ov-events { grid-column: 3; grid-row: 2; }
 

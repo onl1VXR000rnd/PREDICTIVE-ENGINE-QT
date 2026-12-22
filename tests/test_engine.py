@@ -264,3 +264,88 @@ def test_signal_archive_failure_is_best_effort(tmp_path, store, monkeypatch):
     assert archive_events[0]["level"] == "WARN"
     assert archive_events[0]["signal_id"] == doc["id"]
     assert "signal.published" in {e["type"] for e in logs}
+
+
+def test_phase3_engine_auto_reconnect_switches_fixture_to_mt5(tmp_path, store):
+    fixture = FixtureFeed(anchor_utc=ANCHOR_UTC)
+
+    class ReadyMt5Feed(FixtureFeed):
+        name = "mt5"
+
+        def is_connected(self) -> bool:
+            return True
+
+    ready = ReadyMt5Feed(anchor_utc=ANCHOR_UTC)
+    attempts = {"n": 0}
+
+    def provider():
+        attempts["n"] += 1
+        return ready
+
+    app = create_app(
+        store=store,
+        feed=fixture,
+        data_dir=tmp_path / "data",
+        clock=fixture.clock,
+        feed_reconnect=provider,
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+    engine = app.state.engine
+    assert engine.try_reconnect_feed(force=True) is True
+    assert attempts["n"] == 1
+    assert engine.feed is ready
+    assert app.state.feed is ready
+    types = {e["type"] for e in client.get("/api/v1/logs?limit=50").json()["events"]}
+    assert "feed.switched" in types
+
+    health = client.get("/api/v1/health").json()
+    assert health["feed"] == "mt5"
+    assert health["mt5_connected"] is True
+
+    assert engine.try_reconnect_feed(force=True) is False
+    assert attempts["n"] == 1
+
+
+def test_phase3_engine_auto_reconnect_setting_and_failures(tmp_path, store):
+    fixture = FixtureFeed(anchor_utc=ANCHOR_UTC)
+
+    class DeadFeed(FixtureFeed):
+        name = "mt5"
+
+        def is_connected(self) -> bool:
+            return False
+
+    attempts = {"n": 0}
+
+    def failing_provider():
+        attempts["n"] += 1
+        raise RuntimeError("terminal not ready")
+
+    app = create_app(
+        store=store,
+        feed=fixture,
+        data_dir=tmp_path / "data",
+        clock=fixture.clock,
+        feed_reconnect=failing_provider,
+    )
+    engine = app.state.engine
+    assert engine.try_reconnect_feed(force=True) is False
+    assert engine.feed is fixture
+    assert "terminal not ready" in (engine.last_reconnect_error() or "")
+
+    app2 = create_app(
+        store=store,
+        feed=fixture,
+        data_dir=tmp_path / "data2",
+        clock=fixture.clock,
+        feed_reconnect=lambda: DeadFeed(anchor_utc=ANCHOR_UTC),
+    )
+    assert app2.state.engine.try_reconnect_feed(force=True) is False
+    assert app2.state.engine.feed is fixture
+
+    payload = store.raw_settings()
+    payload["market_data"]["auto_reconnect_mt5"] = False
+    store.update_settings(payload)
+    before = attempts["n"]
+    assert engine.try_reconnect_feed(force=True) is False
+    assert attempts["n"] == before

@@ -192,6 +192,30 @@ here on the Windows PC with MT5:
 6. Record the demo run result (dates, signal count, win rate, forward Brier,
    OOS Brier, drift status) for the Phase 7 review.
 
+## 8b. Phase 3 checks (diagnostics, flexibility, request id)
+
+- `curl.exe http://127.0.0.1:8089/api/v1/health` includes `feed`,
+  `mt5_connected`, `ea_online`, `ea_engine_status`, `socket_clients`,
+  `last_cycle`, `last_error`, and the response has an `X-Request-ID` header
+  (send your own `X-Request-ID: test-1` header and it is echoed back).
+- Overview tab shows a **Diagnostics** panel. With MT5 closed and the EA not
+  attached it lists `FEED_FIXTURE` (WARN) and `EA_OFFLINE` (WARN), each with a
+  concrete fix. Attach the EA and the `EA_OFFLINE` item disappears.
+- Open MetaTrader 5 after the engine started on fixture (launcher without
+  `--feed fixture`): within `market_data.mt5_reconnect_interval_seconds`
+  (default 30 s) the feed switches to MT5 without restarting the engine, the
+  log shows `feed.switched`, and `/api/v1/health` shows `feed: "mt5"`.
+  Turn `market_data.auto_reconnect_mt5` off in Settings to disable this.
+- Settings tab has an **Engine Control** section (`control.command_ttl_seconds`)
+  and the EA Connector section uses `ea.use_socket`. Old keys
+  `ea.socket_enabled` and `ea.command_ttl_seconds` in an existing
+  `settings.yaml` are still accepted and mapped on load.
+- The Market Data Sources section hides optional external sources (MT5
+  calendar, Alpha Vantage, OSINT) by default; use **Show optional external
+  sources** to reveal them.
+- Errors keep the shape `{"error": {"code", "message", "fields"}}` and carry
+  the same `X-Request-ID` response header as the request.
+
 ## 9. Shutdown
 
 File > Exit in the WebUI, or Ctrl+C in the launcher console. The engine stops

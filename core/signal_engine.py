@@ -432,9 +432,15 @@ class SignalEngine:
         bar_store: BarStore | None = None,
         profile: BrokerProfileStore | None = None,
         evaluation: EvaluationService | None = None,
+        reconnect_feed: Callable[[], DataFeed | None] | None = None,
+        on_feed_switch: Callable[[DataFeed], None] | None = None,
     ) -> None:
         self.store = store
         self.feed = feed
+        self._reconnect_feed = reconnect_feed
+        self._on_feed_switch = on_feed_switch
+        self._reconnect_last_attempt: float | None = None
+        self._reconnect_last_error: str | None = None
         self.storage = storage
         self.ea = ea
         self.bus = bus
@@ -518,6 +524,7 @@ class SignalEngine:
             try:
                 now = self._clock()
                 self.ea.tick(now)
+                self.try_reconnect_feed()
                 settings = self.store.settings
                 tf_seconds = tf_minutes(settings.symbol.timeframe) * 60
                 bar_close = floor_utc(now, tf_seconds)
@@ -538,6 +545,60 @@ class SignalEngine:
             except Exception as exc:
                 self.bus.publish("ERROR", "error", f"Engine loop error: {type(exc).__name__}: {exc}")
             stop_event.wait(timeout=0.5)
+
+    def try_reconnect_feed(self, *, force: bool = False) -> bool:
+        """Ganti feed fixture ke MT5 saat terminal siap, tanpa restart engine."""
+
+        with self._state_lock:
+            provider = self._reconnect_feed
+            current = self.feed
+            last_attempt = self._reconnect_last_attempt
+        if provider is None or getattr(current, "name", "") not in ("fixture", None):
+            return False
+        settings = self.store.settings
+        if not settings.market_data.auto_reconnect_mt5:
+            return False
+        now_mono = time.monotonic()
+        interval = float(settings.market_data.mt5_reconnect_interval_seconds)
+        if not force and last_attempt is not None and now_mono - last_attempt < interval:
+            return False
+        with self._state_lock:
+            self._reconnect_last_attempt = now_mono
+        try:
+            candidate = provider()
+        except Exception as exc:
+            with self._state_lock:
+                self._reconnect_last_error = f"{type(exc).__name__}: {exc}"
+            return False
+        if candidate is None or not bool(getattr(candidate, "is_connected", lambda: False)()):
+            with self._state_lock:
+                self._reconnect_last_error = "MT5 feed not connected yet."
+            return False
+        with self._state_lock:
+            previous = self.feed
+            self.feed = candidate
+            self._last_cycle_marker = None
+            self._last_sync = None
+            self._reconnect_last_error = None
+        if previous is not candidate and callable(getattr(previous, "shutdown", None)):
+            try:
+                previous.shutdown()
+            except Exception:
+                pass
+        if self._on_feed_switch is not None:
+            self._on_feed_switch(candidate)
+        from_name = getattr(previous, "name", "fixture")
+        self.bus.publish(
+            "INFO",
+            "feed.switched",
+            f"Data feed switched from {from_name} to {candidate.name} (no restart needed).",
+            data={"from": from_name, "to": candidate.name},
+        )
+        return True
+
+    def last_reconnect_error(self) -> str | None:
+        with self._state_lock:
+            return self._reconnect_last_error
 
     # --------------------------------------------------------------- accessors
     def last_signal(self) -> dict[str, Any] | None:

@@ -159,3 +159,32 @@ def test_phase3_backtest_settings_and_trend_follow_template(store):
     assert tpl.ml.model == "lightgbm"
     assert tpl.ml.calibration == "isotonic"
     assert tpl.status == "candidate"
+
+
+def test_phase3_settings_flexible_defaults_and_legacy_mapping():
+    from pydantic import ValidationError as PydanticValidationError
+
+    from core.config import Settings
+
+    s = Settings()
+    assert s.control.command_ttl_seconds == 15
+    assert s.ea.use_socket is True
+    assert s.market_data.auto_reconnect_mt5 is True
+    assert s.market_data.mt5_reconnect_interval_seconds == 30
+
+    legacy = Settings.model_validate(
+        {"ea": {"socket_enabled": False, "command_ttl_seconds": 25}}
+    )
+    assert legacy.ea.use_socket is False
+    assert legacy.control.command_ttl_seconds == 25
+    assert "socket_enabled" not in legacy.ea.model_dump()
+    assert "command_ttl_seconds" not in legacy.ea.model_dump()
+
+    explicit = Settings.model_validate(
+        {"ea": {"socket_enabled": True, "use_socket": False}, "control": {"command_ttl_seconds": 40}}
+    )
+    assert explicit.ea.use_socket is False
+    assert explicit.control.command_ttl_seconds == 40
+
+    with pytest.raises(PydanticValidationError):
+        Settings.model_validate({"control": {"command_ttl_seconds": 1}})

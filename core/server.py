@@ -11,6 +11,8 @@ import json
 import re
 import sys
 import time
+import uuid
+from contextvars import ContextVar
 from datetime import datetime
 from http import HTTPStatus
 from pathlib import Path
@@ -45,6 +47,8 @@ from core.storage import Storage
 
 _UTC_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
 _SYMBOL_PATTERN = r"^[A-Z0-9][A-Z0-9._#-]{1,31}$"
+_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_REQUEST_ID: ContextVar[str | None] = ContextVar("request_id", default=None)
 _TIMEFRAMES = ("M5", "M15", "M30", "H1", "H4", "D1")
 _LEVELS = ("DEBUG", "INFO", "WARN", "ERROR")
 FEED_CHOICES = ("auto", "fixture", "mt5")
@@ -154,6 +158,7 @@ def create_app(
     webui_dir: Path | str | None = None,
     shutdown_callback: Callable[[], None] | None = None,
     restart_callback: Callable[[str | None], None] | None = None,
+    feed_reconnect: Callable[[], DataFeed | None] | None = None,
 ) -> FastAPI:
     """Bangun aplikasi FastAPI lengkap dengan store, storage, event bus, EA session, engine."""
 
@@ -180,6 +185,8 @@ def create_app(
         clock=clock,
         bar_store=bar_store,
         profile=profile,
+        reconnect_feed=feed_reconnect,
+        on_feed_switch=lambda new_feed: setattr(app.state, "feed", new_feed),
     )
 
     app = FastAPI(
@@ -190,6 +197,19 @@ def create_app(
         redoc_url=None,
         openapi_url="/api/openapi.json",
     )
+
+    @app.middleware("http")
+    async def _request_id_middleware(request: Request, call_next):
+        incoming = (request.headers.get("x-request-id") or "").strip()
+        rid = incoming if _REQUEST_ID_PATTERN.fullmatch(incoming) else uuid.uuid4().hex[:12]
+        request.state.request_id = rid
+        token = _REQUEST_ID.set(rid)
+        try:
+            response = await call_next(request)
+        finally:
+            _REQUEST_ID.reset(token)
+        response.headers["X-Request-ID"] = rid
+        return response
 
     commands = CommandStore(resolved_data_dir / "db" / "commands.sqlite")
     settings = store.settings
@@ -295,7 +315,7 @@ def create_app(
             params=params,
             idempotency_key=idempotency_key,
             now=now,
-            ttl_seconds=store.settings.ea.command_ttl_seconds,
+            ttl_seconds=store.settings.control.command_ttl_seconds,
         )
         if created:
             bus.publish(
@@ -327,7 +347,7 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(app: FastAPI):
-        if store.settings.ea.socket_enabled:
+        if store.settings.ea.use_socket:
             if await ea_socket.start():
                 bus.publish(
                     "INFO",
@@ -386,7 +406,8 @@ def create_app(
         last_error_event = errors[-1] if errors else None
         if not engine.is_running:
             reasons.append("ENGINE_STOPPED")
-        if getattr(feed, "name", "fixture") != "mt5":
+        feed_name = getattr(engine.feed, "name", "fixture")
+        if feed_name != "mt5":
             reasons.append("FEED_NOT_MT5")
         status = "OK"
         last_error = None
@@ -398,11 +419,154 @@ def create_app(
         return {
             "status": status,
             "status_reasons": reasons,
-            "feed": getattr(feed, "name", "fixture"),
+            "feed": feed_name,
             "last_cycle_utc": last_cycle_utc,
             "last_error": last_error,
             "commands": commands.counts(),
         }
+
+    def mt5_connected() -> bool:
+        current_feed = engine.feed
+        if getattr(current_feed, "name", "fixture") != "mt5":
+            return False
+        try:
+            return bool(current_feed.is_connected())
+        except Exception:
+            return False
+
+    def socket_client_count() -> int:
+        try:
+            return int(ea_socket.status().get("client_count", 0))
+        except Exception:
+            return 0
+
+    def ea_engine_status(now: datetime) -> str:
+        ctx = context_with_sync()
+        ea_state = ea.state_snapshot(now)
+        if not ea_state.get("online"):
+            return "OFFLINE"
+        if ctx.get("syncing"):
+            return "SYNCING"
+        active = store.settings.symbol
+        broker = f"{active.symbol}{active.broker_suffix}"
+        chart_symbol = str(ea_state.get("chart_symbol") or "").upper()
+        if chart_symbol and chart_symbol not in (active.symbol, broker):
+            return "MISMATCH"
+        if ea_state.get("chart_timeframe") and ea_state.get("chart_timeframe") != active.timeframe:
+            return "MISMATCH"
+        return "ONLINE"
+
+    def build_diagnostics(now: datetime) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        settings_now = store.settings
+        feed_name = getattr(engine.feed, "name", "fixture")
+        if not engine.is_running:
+            items.append({
+                "code": "ENGINE_STOPPED",
+                "severity": "ERROR",
+                "title": "Engine loop is not running",
+                "detail": "The scheduler is stopped, so no new bars are processed.",
+                "fix": "Press Start engine (or restart from the WebUI/terminal).",
+            })
+        if feed_name != "mt5":
+            if settings_now.market_data.auto_reconnect_mt5:
+                fix = (
+                    "Open MetaTrader 5 and log in. The engine retries MT5 automatically "
+                    f"every {settings_now.market_data.mt5_reconnect_interval_seconds}s."
+                )
+            else:
+                fix = "Open MetaTrader 5, log in, then restart the engine with feed auto or mt5."
+            items.append({
+                "code": "FEED_FIXTURE",
+                "severity": "WARN",
+                "title": "MT5 feed not connected — using fixture data",
+                "detail": "Market data comes from the deterministic fixture feed, not MetaTrader 5.",
+                "fix": fix,
+            })
+        elif not mt5_connected():
+            items.append({
+                "code": "MT5_DISCONNECTED",
+                "severity": "ERROR",
+                "title": "MT5 feed is disconnected",
+                "detail": "The engine selected the MT5 feed but the terminal is not answering.",
+                "fix": "Check that MetaTrader 5 is running and logged in on this PC.",
+            })
+        ea_state = ea.state_snapshot(now)
+        if not ea_state.get("online"):
+            items.append({
+                "code": "EA_OFFLINE",
+                "severity": "WARN",
+                "title": "EA Connector is offline",
+                "detail": "No heartbeat or snapshot has arrived within the EA timeout.",
+                "fix": "Attach PES_EA_Connector to a chart and allow WebRequest to http://127.0.0.1:8089.",
+            })
+        ctx = context_with_sync()
+        if ctx.get("syncing"):
+            items.append({
+                "code": "CONTEXT_SYNCING",
+                "severity": "INFO",
+                "title": "Chart is switching to the active symbol/timeframe",
+                "detail": (
+                    f"Engine context is {ctx.get('symbol')}/{ctx.get('timeframe')}; "
+                    f"EA chart is {ea_state.get('chart_symbol')}/{ea_state.get('chart_timeframe')}."
+                ),
+                "fix": "Wait a few seconds; the EA moves the chart automatically.",
+            })
+        elif ea_state.get("online") and ea_engine_status(now) == "MISMATCH":
+            items.append({
+                "code": "CHART_MISMATCH",
+                "severity": "WARN",
+                "title": "EA chart does not match the engine context",
+                "detail": (
+                    f"Engine context is {ctx.get('symbol')}/{ctx.get('timeframe')}; "
+                    f"EA chart is {ea_state.get('chart_symbol')}/{ea_state.get('chart_timeframe')}."
+                ),
+                "fix": "Open the same symbol/timeframe in MT5 or change context in the WebUI title bar.",
+            })
+        if ea_state.get("online") and settings_now.ea.use_socket and socket_client_count() == 0:
+            items.append({
+                "code": "CONTROL_SOCKET_IDLE",
+                "severity": "INFO",
+                "title": "EA is using HTTP polling (control socket has no client)",
+                "detail": f"Control socket is enabled on port {settings_now.ea.socket_port} but no EA is connected.",
+                "fix": "Enable InpUseControlSocket and allow DLL/socket in the EA, or keep HTTP polling (it still works).",
+            })
+        status_block = engine_status_block()
+        if status_block.get("last_error"):
+            items.append({
+                "code": "LAST_ERROR",
+                "severity": "ERROR",
+                "title": "Last engine cycle reported an error",
+                "detail": str(status_block["last_error"]),
+                "fix": "Open the Logs tab (level ERROR) to see the full trace.",
+            })
+        elif engine.last_reconnect_error() and feed_name != "mt5":
+            items.append({
+                "code": "MT5_RECONNECT_PENDING",
+                "severity": "INFO",
+                "title": "Waiting for MT5 to become available",
+                "detail": str(engine.last_reconnect_error()),
+                "fix": "Open MetaTrader 5 and log in; the engine keeps retrying automatically.",
+            })
+        dq = engine.last_data_quality()
+        if dq is not None and dq.get("fresh") is False:
+            items.append({
+                "code": "DATA_STALE",
+                "severity": "WARN",
+                "title": "Last market data snapshot is stale",
+                "detail": str(dq.get("reason") or dq.get("status") or "fresh=false"),
+                "fix": "Check the MT5 chart and the EA heartbeat; the terminal may be closed or in a weekend gap.",
+            })
+        last_signal = engine.last_signal()
+        if last_signal is None and engine.is_running:
+            items.append({
+                "code": "NO_SIGNAL_YET",
+                "severity": "INFO",
+                "title": "No signal has been computed yet",
+                "detail": "The engine waits for enough bars / the next bar close.",
+                "fix": "Press Recompute in the WebUI or wait for the next closed bar.",
+            })
+        return items
 
     # ------------------------------------------------------------ error handlers
     @app.exception_handler(ApiError)
@@ -454,7 +618,12 @@ def create_app(
     async def _unhandled_error_handler(_request: Request, exc: Exception) -> JSONResponse:
         # Detail exception hanya masuk log engine, tidak dikirim ke client.
         try:
-            bus.publish("ERROR", "error", f"Unhandled server error: {type(exc).__name__}: {exc}")
+            bus.publish(
+                "ERROR",
+                "error",
+                f"Unhandled server error: {type(exc).__name__}: {exc}",
+                data={"request_id": _REQUEST_ID.get()},
+            )
         except Exception:
             pass
         return error_response(500, "INTERNAL_ERROR", "Unexpected server error.")
@@ -462,6 +631,10 @@ def create_app(
     # ------------------------------------------------------------------- system
     @app.get("/api/v1/health", tags=["system"])
     def health() -> dict[str, Any]:
+        now = clock()
+        status_block = engine_status_block()
+        ea_state = ea.state_snapshot(now)
+        last_cycle = engine.last_cycle_utc()
         return {
             "status": "ok",
             "service": ENGINE_NAME,
@@ -469,6 +642,14 @@ def create_app(
             "phase": PHASE,
             "schema_version": SCHEMA_VERSION,
             "uptime_seconds": uptime_seconds(),
+            "engine_status": status_block["status"],
+            "feed": getattr(engine.feed, "name", "fixture"),
+            "mt5_connected": mt5_connected(),
+            "ea_online": bool(ea_state.get("online")),
+            "ea_engine_status": ea_engine_status(now),
+            "socket_clients": socket_client_count(),
+            "last_cycle": format_utc(last_cycle) if last_cycle is not None else None,
+            "last_error": status_block.get("last_error"),
         }
 
     @app.get("/api/v1/status", tags=["system"])
@@ -514,7 +695,7 @@ def create_app(
                 "template_version": template.version,
                 "template_name": template.name,
                 "template_status": template.status,
-                "feed": feed.name,
+                "feed": getattr(engine.feed, "name", "fixture"),
             },
             "status": engine.last_status(),
             "signal": signal_summary,
@@ -524,6 +705,16 @@ def create_app(
             "sync": engine.last_sync(),
             "ea": ea.state_snapshot(now),
             "context": context_with_sync(),
+            "health": {
+                "feed": getattr(engine.feed, "name", "fixture"),
+                "mt5_connected": mt5_connected(),
+                "ea_online": bool(ea.state_snapshot(now).get("online")),
+                "ea_engine_status": ea_engine_status(now),
+                "socket_clients": socket_client_count(),
+                "last_cycle": format_utc(last_cycle) if last_cycle is not None else None,
+                "last_error": engine_status_block().get("last_error"),
+            },
+            "diagnostics": build_diagnostics(now),
         }
 
     # ------------------------------------------------------- broker & data L0
@@ -883,7 +1074,7 @@ def create_app(
         active_broker_symbol = f"{current.symbol.symbol}{current.symbol.broker_suffix}"
         requested_symbol = str(body.get("symbol") or "")
         requested_timeframe = str(body.get("timeframe") or "")
-        socket_enabled = current.ea.socket_enabled
+        socket_enabled = current.ea.use_socket
         return {
             "accepted": True,
             "engine_version": ENGINE_VERSION,
@@ -959,7 +1150,8 @@ def create_app(
             "indicators": indicators.indicators,
             "heartbeat_seconds": current.ea.heartbeat_seconds,
             "snapshot_interval_seconds": current.ea.snapshot_interval_seconds,
-            "socket_enabled": current.ea.socket_enabled,
+            "use_socket": current.ea.use_socket,
+            "socket_enabled": current.ea.use_socket,
             "socket_port": current.ea.socket_port,
         }
 
