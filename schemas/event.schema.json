@@ -16,7 +16,7 @@
       "enum": [
         "engine.started", "engine.stopped", "bar.closed", "signal.published",
         "status.changed", "ea.connected", "ea.disconnected", "data.warning",
-        "model.promoted", "drift.warning", "signal.ack", "error"
+        "model.promoted", "drift.warning", "signal.ack", "signal.archive_failed", "error"
       ]
     },
     "symbol": { "type": ["string", "null"], "pattern": "^[A-Z0-9][A-Z0-9._#-]{1,31}$" },

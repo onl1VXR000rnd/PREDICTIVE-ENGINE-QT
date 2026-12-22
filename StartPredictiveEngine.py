@@ -173,6 +173,10 @@ def port_available(host: str, port: int) -> bool:
             return False
 
 
+def is_git_checkout(root: Path) -> bool:
+    return (root / ".git").exists()
+
+
 def wait_port_free(host: str, port: int, timeout: float = 5.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -313,6 +317,16 @@ def main(argv: list[str] | None = None) -> int:
             "engine.started",
             f"{ENGINE_NAME} {ENGINE_VERSION} server listening on {url} (phase {PHASE}, feed={feed.name}).",
         )
+        if first_run and not is_git_checkout(REPO_ROOT):
+            warning = (
+                "Folder ini bukan checkout git (kemungkinan diekstrak dari ZIP); update `git pull` "
+                "di folder lain tidak berpengaruh. Engine tetap berjalan dari folder ini."
+            )
+            print(f"[WARN] {warning}", file=sys.stderr)
+            try:
+                app.state.bus.publish("WARN", "data.warning", warning)
+            except Exception:
+                pass
         if store.settings.general.auto_start_engine:
             app.state.engine.start()
 

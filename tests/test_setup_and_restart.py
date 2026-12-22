@@ -237,3 +237,11 @@ def test_webui_has_editable_settings_and_restart_controls():
     css = (REPO_ROOT / "webui" / "styles.css").read_text(encoding="utf-8")
     for marker in (".settings-actions", ".settings-form-grid", ".field-error", ".settings-feed-box"):
         assert marker in css, f"missing marker in styles.css: {marker}"
+
+
+def test_is_git_checkout_detects_git_marker(tmp_path):
+    from StartPredictiveEngine import is_git_checkout
+
+    assert is_git_checkout(tmp_path) is False
+    (tmp_path / ".git").mkdir()
+    assert is_git_checkout(tmp_path) is True

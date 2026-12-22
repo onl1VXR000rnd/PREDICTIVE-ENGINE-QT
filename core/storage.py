@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,32 @@ from typing import Any
 
 from core.config import atomic_write_text
 from core.contracts import parse_utc
+
+
+_FORBIDDEN_PATH_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_WINDOWS_RESERVED_NAMES = {
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+}
+
+
+def _safe_path_component(value: str, *, max_length: int = 120) -> str:
+    """Sanitasi nilai menjadi satu komponen path yang aman di Windows dan POSIX."""
+
+    original = str(value)
+    digest = hashlib.sha256(original.encode("utf-8")).hexdigest()
+    text = _FORBIDDEN_PATH_CHARS.sub("_", original).strip(" .")
+    if len(text) > max_length:
+        text = text[: max_length - 9].rstrip(" .") + "-" + digest[:8]
+    if not text or text in (".", ".."):
+        text = f"sig-{digest[:12]}"
+    elif text.split(".", 1)[0].lower() in _WINDOWS_RESERVED_NAMES:
+        text = f"_{text}"
+    return text
 
 
 def _json_text(doc: Any, *, indent: int | None = 2) -> str:
@@ -96,30 +123,40 @@ class Storage:
         key = str(doc["idempotency_key"])
         bar_close = parse_utc(doc["as_of_bar_close_utc"])
 
-        latest_path = self.signals_latest_dir / f"{symbol}_{timeframe}.json"
-        archive_path = (
+        safe_symbol = _safe_path_component(symbol)
+        safe_timeframe = _safe_path_component(timeframe)
+        latest_path = self.signals_latest_dir / f"{safe_symbol}_{safe_timeframe}.json"
+        archive_dir = (
             self.signals_archive_dir
-            / symbol
-            / timeframe
+            / safe_symbol
+            / safe_timeframe
             / f"{bar_close:%Y}"
             / f"{bar_close:%m}"
             / f"{bar_close:%d}"
-            / f"{signal_id}.json"
         )
+        filename_budget = max(40, min(100, 250 - len(str(archive_dir)) - len(".json") - 1))
+        archive_path = archive_dir / f"{_safe_path_component(signal_id, max_length=filename_budget)}.json"
         text = _json_text(doc)
 
         with self._lock:
             atomic_write_text(latest_path, text)
-            atomic_write_text(archive_path, text)
-
             is_new = key not in self._seen_keys
             if is_new:
                 _append_line(self.signal_log_path, json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n")
                 self._index_signal(doc)
+            archive_written = False
+            archive_error: str | None = None
+            try:
+                atomic_write_text(archive_path, text)
+                archive_written = True
+            except Exception as exc:  # best-effort: kegagalan arsip tidak membatalkan sinyal
+                archive_error = f"{type(exc).__name__}: {exc}"
 
         return {
             "latest_path": str(latest_path.relative_to(self.root)),
-            "archive_path": str(archive_path.relative_to(self.root)),
+            "archive_path": str(archive_path.relative_to(self.root)) if archive_written else None,
+            "archive_written": archive_written,
+            "archive_error": archive_error,
             "appended": is_new,
         }
 

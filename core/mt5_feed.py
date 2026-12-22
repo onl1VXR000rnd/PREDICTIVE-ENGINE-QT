@@ -150,7 +150,11 @@ class MT5Feed(DataFeed):
         except Exception:
             return []
         names: list[str] = []
-        for item in items or []:
+        try:
+            item_list = list(items) if items is not None else []
+        except TypeError:
+            item_list = []
+        for item in item_list:
             if isinstance(item, str):
                 names.append(item)
             elif isinstance(item, dict):
@@ -333,9 +337,11 @@ class MT5Feed(DataFeed):
                 raw = fn(broker_symbol, tf_const, start_pos, count)
             except Exception:
                 break
-            if not raw:
+            if raw is None:
                 break
             rows = list(raw)
+            if not rows:
+                break
             for rate in rows:
                 bar = self._to_bar(rate, tf_seconds, server_now)
                 if bar is not None:

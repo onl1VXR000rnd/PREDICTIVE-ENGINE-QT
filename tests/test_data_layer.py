@@ -1109,3 +1109,47 @@ def test_walk_forward_reports_ml_section_and_ablation(store):
     else:
         assert ml["reason"]
     assert report["baseline_overall"]["n_trades"] >= 0
+
+
+class ArrayLikeRates:
+    """Meniru numpy.ndarray: `bool()` melempar ValueError seperti array >1 elemen."""
+
+    def __init__(self, rows):
+        self._rows = list(rows)
+
+    def __bool__(self):
+        raise ValueError("The truth value of an array with more than one element is ambiguous.")
+
+    def __iter__(self):
+        return iter(self._rows)
+
+    def __len__(self):
+        return len(self._rows)
+
+
+def test_mt5_feed_get_bars_handles_array_like_rates_without_truthiness():
+    client = _mt5_client(closed=4)
+    original = client.copy_rates_from_pos
+    client.copy_rates_from_pos = lambda symbol, timeframe, start_pos, count: ArrayLikeRates(
+        original(symbol, timeframe, start_pos, count)
+    )
+    feed = MT5Feed(client=client)
+    feed.connect()
+    bars = feed.get_bars("XAUUSD", "M15", limit=3)
+    assert len(bars) == 3
+    assert bars == sorted(bars, key=lambda bar: bar.open_time_utc)
+
+
+def test_mt5_feed_get_bars_handles_numpy_ndarray_rates():
+    client = _mt5_client(closed=4)
+    original = client.copy_rates_from_pos
+    client.copy_rates_from_pos = lambda symbol, timeframe, start_pos, count: np.array(
+        original(symbol, timeframe, start_pos, count), dtype=object
+    )
+    feed = MT5Feed(client=client)
+    feed.connect()
+    bars = feed.get_bars("XAUUSD", "M15", limit=3)
+    assert len(bars) == 3
+
+    client.copy_rates_from_pos = lambda *_args: np.array([], dtype=object)
+    assert feed.get_bars("XAUUSD", "M15", limit=3) == []

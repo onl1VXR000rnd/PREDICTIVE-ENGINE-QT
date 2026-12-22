@@ -1535,7 +1535,17 @@ class SignalEngine:
 
             # Engine tidak boleh pernah menulis sinyal yang melanggar kontrak.
             validate_document("signal", signal_doc)
-            self.storage.write_signal(signal_doc)
+            write_result = self.storage.write_signal(signal_doc)
+            if write_result.get("archive_written") is False:
+                self.bus.publish(
+                    "WARN",
+                    "signal.archive_failed",
+                    f"Signal {signal_id}: archive write failed: {write_result.get('archive_error')}",
+                    symbol=symbol,
+                    timeframe=timeframe,
+                    signal_id=signal_id,
+                    data={"error": write_result.get("archive_error")},
+                )
             self.profile.persist(now)
 
             # --------------------------------------------------- events + state

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -191,3 +193,74 @@ def test_storage_write_signal_is_idempotent_and_atomic(tmp_path, store):
     appended = storage.write_signal(clone)
     assert appended["appended"] is True
     assert len(storage.read_signal_log()) == 2
+
+
+def test_signal_archive_path_is_sanitized_for_windows(tmp_path, store):
+    feed = FixtureFeed(anchor_utc=ANCHOR_UTC)
+    client, _app = _client(tmp_path, store, feed)
+    connect_ea(client)
+    doc = client.post("/api/v1/engine/recompute").json()
+    assert ":" in doc["id"]
+
+    storage = Storage(tmp_path / "data")
+    result = storage.write_signal(doc)
+    archive_path = result["archive_path"]
+    assert result["archive_written"] is True
+    assert archive_path is not None
+    parts = Path(archive_path).parts
+    assert all(
+        not any(ch in part for ch in '<>:"\\|?*') and not part.endswith((" ", ".")) and part not in (".", "..")
+        for part in parts
+    )
+    assert (storage.root / archive_path).is_file()
+    archived = json.loads((storage.root / archive_path).read_text(encoding="utf-8"))
+    assert archived["id"] == doc["id"]
+
+    weird = dict(
+        doc,
+        id='x/y\\z:w*e?f|g<h>i"j.' + "k" * 220,
+        idempotency_key=doc["idempotency_key"] + "-weird",
+    )
+    weird_result = storage.write_signal(weird)
+    weird_path = weird_result["archive_path"]
+    assert weird_result["archive_written"] is True
+    assert weird_path is not None
+    weird_parts = Path(weird_path).parts
+    assert all(
+        not any(ch in part for ch in '<>:"\\|?*') and not part.endswith((" ", ".")) and part not in (".", "..")
+        for part in weird_parts
+    )
+    name = weird_parts[-1]
+    assert len(name) <= 255
+    assert (storage.root / weird_path).is_file()
+    assert json.loads((storage.root / weird_path).read_text(encoding="utf-8"))["id"] == weird["id"]
+
+
+def test_signal_archive_failure_is_best_effort(tmp_path, store, monkeypatch):
+    import core.storage as storage_module
+
+    feed = FixtureFeed(anchor_utc=ANCHOR_UTC)
+    client, _app = _client(tmp_path, store, feed)
+    connect_ea(client)
+    original = storage_module.atomic_write_text
+
+    def fail_archive(path, text):
+        if "archive" in Path(path).parts:
+            raise OSError("[Errno 22] Invalid argument")
+        return original(path, text)
+
+    monkeypatch.setattr(storage_module, "atomic_write_text", fail_archive)
+    r = client.post("/api/v1/engine/recompute")
+    assert r.status_code == 200, r.text
+    doc = r.json()
+
+    storage = Storage(tmp_path / "data")
+    assert storage.find_signal(doc["id"]) is not None
+    assert len(storage.read_signal_log()) == 1
+    assert client.get("/api/v1/signal").json()["id"] == doc["id"]
+    logs = client.get("/api/v1/logs?limit=100").json()["events"]
+    archive_events = [e for e in logs if e["type"] == "signal.archive_failed"]
+    assert len(archive_events) == 1
+    assert archive_events[0]["level"] == "WARN"
+    assert archive_events[0]["signal_id"] == doc["id"]
+    assert "signal.published" in {e["type"] for e in logs}

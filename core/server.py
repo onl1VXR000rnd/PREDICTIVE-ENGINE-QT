@@ -604,6 +604,8 @@ def create_app(
                         continue
                     if getter in done and not getter.cancelled():
                         yield _sse_format(getter.result())
+                if stop_event.is_set():
+                    yield 'event: shutdown\ndata: {"status": "shutting_down"}\n\n'
             except asyncio.CancelledError:
                 raise
             finally:
@@ -614,7 +616,7 @@ def create_app(
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
+                "Connection": "close",
                 "X-Accel-Buffering": "no",
             },
         )

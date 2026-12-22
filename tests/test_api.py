@@ -410,3 +410,20 @@ def test_models_endpoint_lists_registry(client):
     assert body["schema_version"] == "1.0.0"
     assert isinstance(body["models"], list)
     assert body["available"] is bool(body["models"])
+
+
+def test_events_stream_closes_cleanly_on_shutdown(tmp_path, store, feed):
+    from fastapi.testclient import TestClient
+
+    from core.server import create_app
+
+    app = create_app(store=store, feed=feed, data_dir=tmp_path / "data", clock=feed.clock)
+    with TestClient(app) as client:
+        with client.stream("GET", "/events") as response:
+            assert response.status_code == 200
+            assert response.headers["connection"] == "close"
+            lines = response.iter_lines()
+            assert next(lines) == ": connected"
+            app.state.sse_stop.set()
+            rest = list(lines)
+            assert any("shutting_down" in line for line in rest)
