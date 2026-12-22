@@ -8,6 +8,8 @@ or modifies orders.**
 
 Full design: `docs/PREDICTIVE-ENGINE_BLUEPRINT.md`.
 
+Deferred ideas and future backlog: `docs/FUTURE_BACKLOG.md`.
+
 ## Current status: Phase 6 - Uji Maju Demo (Forward Demo Test)
 
 Phases 0-6 ship the contracts, the engine skeleton, the L0 data layer (Parquet +
