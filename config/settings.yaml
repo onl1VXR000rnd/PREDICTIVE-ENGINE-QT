@@ -56,7 +56,7 @@ ea:
   request_snapshot: false    # transient: minta EA kirim snapshot segera
   use_socket: true           # kanal kontrol TCP native (JSON-lines), fallback HTTP tetap jalan
   socket_host: "127.0.0.1"   # lock: hanya loopback
-  socket_port: 8090          # port kanal kontrol
+  socket_port: 18089         # port kanal kontrol (wajib != general.port 8089)
 
 control:
   command_ttl_seconds: 15    # perintah kontrol pending lebih lama -> expired

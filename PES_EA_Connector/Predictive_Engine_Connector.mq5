@@ -28,8 +28,8 @@ input string InpEngineUrl             = "http://127.0.0.1:8089"; // Base URL eng
 input int    InpHeartbeatSeconds      = 5;                        // Interval heartbeat (detik)
 input int    InpPollSeconds           = 2;                        // Interval polling sinyal (detik)
 input int    InpSnapshotSeconds       = 60;                       // Interval snapshot berkala (detik)
-input bool   InpUseControlSocket      = true;                     // Kanal kontrol TCP native (127.0.0.1:8090)
-input int    InpControlSocketPort     = 8090;                     // Port kanal kontrol (sama dgn settings ea.socket_port)
+input bool   InpUseControlSocket      = true;                     // Kanal kontrol TCP native (127.0.0.1:18089)
+input int    InpControlSocketPort     = 18089;                    // Port kanal kontrol (sama dgn settings ea.socket_port, != 8089)
 input bool   InpShowHud               = true;                     // Tampilkan HUD di chart
 input int    InpHudCorner             = 0;                        // Pojok HUD: 0=kiri-atas, 1=kiri-bawah, 2=kanan-atas, 3=kanan-bawah
 input bool   InpAlertOnSignal         = true;                     // Popup Alert() untuk sinyal BUY/SELL baru

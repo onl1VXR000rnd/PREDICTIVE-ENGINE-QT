@@ -183,7 +183,7 @@ Path log: ...\PREDICTIVE-ENGINE-QT-main (14)\PREDICTIVE-ENGINE-QT\
 2. **Kompatibilitas mundur.** Semua endpoint EA lama (`/api/v1/ea/handshake`, `/heartbeat`, `/snapshot`, `/signal-ack`, `/config`) dan endpoint WebUI tetap ada. Fitur baru bersifat aditif.
 3. **Read-only by design (batas keras).** Backend, EA, dan WebUI tidak pernah mengeksekusi order. Tidak ada `OrderSend`/`CTrade`, tidak ada tipe perintah BUY/SELL/CLOSE_ALL, tidak ada endpoint trading, dan tidak ada tombol trading. EA tetap observer: membaca data/sinyal, menampilkan HUD, dan hanya menjalankan perintah kontrol non-trading (sinkronisasi chart, recompute, ping).
 4. **Kanal kontrol dua arah (non-trading).**
-   - Utamanya: **TCP socket native MQL5** (`SocketCreate`, `SocketConnect`, `SocketSend`, `SocketReceive`, `SocketClose`) ke server baris-JSON di `127.0.0.1:8090` di samping FastAPI (`:8089`). Tidak memerlukan DLL.
+   - Utamanya: **TCP socket native MQL5** (`SocketCreate`, `SocketConnect`, `SocketSend`, `SocketReceive`, `SocketClose`) ke server baris-JSON di `127.0.0.1:18089` di samping FastAPI (`:8089`). Tidak memerlukan DLL.
    - Fallback opsional: **DLL `ws2_32.dll`** untuk terminal lama yang belum mendukung socket native, diaktifkan lewat input flag. Ini mengadopsi konsep "Allow DLL imports" yang user setujui, tetapi **tidak** menyalin semua trik project lama (tidak ada akses clipboard `user32` / memory `kernel32`, tidak ada injeksi lintas proses). DLL hanya dipakai bila benar-benar diperlukan.
 5. **Keamanan kanal kontrol.**
    - autentikasi `session_token` dari handshake pada setiap koneksi socket;
@@ -264,7 +264,7 @@ Path log: ...\PREDICTIVE-ENGINE-QT-main (14)\PREDICTIVE-ENGINE-QT\
      ```
    - Handshake response ditambah `context`, `engine`, dan `socket` block (tanpa mengubah field lama).
 
-4. **Server TCP socket baris-JSON (`127.0.0.1:8090`)**
+4. **Server TCP socket baris-JSON (`127.0.0.1:18089`)**
    - Modul baru `core/ea_socket.py` memakai `asyncio.start_server`.
    - Protokol: satu baris JSON per pesan (`\n` sebagai delimiter), autentikasi memakai `session_token` yang dikembalikan handshake; pesan pertama harus `auth`.
    - Pesan server → EA: `command` (allowlist: `sync_context`, `recompute`, `ping`), `signal`, `context`, `engine_status`, `ping`.
@@ -278,7 +278,7 @@ Path log: ...\PREDICTIVE-ENGINE-QT-main (14)\PREDICTIVE-ENGINE-QT\
    - `PeSocketConnect()`, `PeSocketSendLine()`, `PeSocketRecvLine()` memakai `SocketCreate/SocketConnect/SocketSend/SocketReceive/SocketClose` native MQL5.
    - Parsing baris JSON dengan `PES_Json.mqh` yang sudah ada.
 2. Tambah input:
-   - `InpUseSocket = true` (default), `InpSocketPort = 8090`,
+   - `InpUseSocket = true` (default), `InpSocketPort = 18089`,
    - `InpUseDllSocketFallback = false` (opsional; memakai `ws2_32.dll` hanya jika diminta),
    - tetap mempertahankan input lama.
 3. Siklus di `OnTimer()`:
@@ -469,7 +469,7 @@ Dokumen ini adalah **scope planning**. Saat user menyetujui isinya, implementasi
 
 1. **Batas read-only (tidak dapat dinegosiasikan)** — PREDICTIVE-ENGINE tidak memiliki eksekusi trading: tidak ada BUY/SELL/CLOSE, tidak ada `OrderSend`/`CTrade`, tidak ada endpoint atau tombol trading. Kanal kontrol dibatasi allowlist tertutup `sync_context`, `recompute`, `ping`; tipe lain ditolak. *Asumsi default:* allowlist ini final; permintaan tipe baru harus ditinjau ulang sebagai perubahan scope.
 2. **Default socket** — TCP socket native MQL5 aktif secara default; fallback `ws2_32.dll` opsional lewat input `InpUseDllSocketFallback=false`. *Asumsi default:* socket native dulu; DLL hanya jika terminal lama tidak mendukung.
-3. **Port socket** — `127.0.0.1:8090` (di luar 8089). *Asumsi default:* 8090.
+3. **Port socket** — `127.0.0.1:18089` (di luar 8089; `ea.socket_port` ditolak jika sama dengan `general.port`). *Asumsi default:* 18089.
 4. **TTL perintah kontrol** — `control.command_ttl_seconds` default 15 detik; perintah kedaluwarsa ditandai `expired` dan tidak dijalankan ulang. *Asumsi default:* 15 detik.
 5. **File test baru** — test untuk kanal kontrol non-trading akan ditambahkan ke file test yang sudah ada (mis. `tests/test_api.py`, `tests/test_engine.py`, `tests/test_data_layer.py`) kecuali user setuju membuat file test baru.
 6. **Kompatibilitas data lama** — sinyal lama di `data/signals` tidak dimigrasi; perbaikan nama file berlaku untuk sinyal baru.

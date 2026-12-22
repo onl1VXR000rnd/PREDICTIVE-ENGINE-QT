@@ -1,4 +1,4 @@
-"""Kanal kontrol TCP native (JSON-lines di 127.0.0.1:8090) — Fase 1.
+"""Kanal kontrol TCP native (JSON-lines di 127.0.0.1:18089) — Fase 1.
 
 Kanal push opsional di samping polling HTTP: server mengirim perintah kontrol
 non-trading (allowlist `sync_context`, `recompute`, `ping`) ke EA yang terhubung,

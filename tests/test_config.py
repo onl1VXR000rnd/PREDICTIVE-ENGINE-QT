@@ -188,3 +188,36 @@ def test_phase3_settings_flexible_defaults_and_legacy_mapping():
 
     with pytest.raises(PydanticValidationError):
         Settings.model_validate({"control": {"command_ttl_seconds": 1}})
+
+
+def test_socket_port_default_18089_and_rejects_engine_port_collision(store):
+    from pydantic import ValidationError as PydanticValidationError
+
+    from core.config import Settings
+
+    assert Settings().ea.socket_port == 18089
+    assert store.settings.ea.socket_port == 18089
+    assert store.settings.general.port == 8089
+
+    with pytest.raises(PydanticValidationError) as exc:
+        Settings.model_validate({"ea": {"socket_port": 8089}})
+    assert any(err["loc"] == ("ea", "socket_port") for err in exc.value.errors())
+
+    payload = _raw(store)
+    payload["ea"]["socket_port"] = 8089
+    with pytest.raises(SettingsValidationError) as err:
+        store.update_settings(payload)
+    assert "ea.socket_port" in err.value.fields
+
+    payload["ea"]["socket_port"] = 18090
+    updated, _ = store.update_settings(payload)
+    assert updated.ea.socket_port == 18090
+
+    for rel in (
+        "config/settings.yaml",
+        "core/config.py",
+        "core/ea_socket.py",
+        "PES_EA_Connector/Predictive_Engine_Connector.mq5",
+        "PES_EA_Connector/MQL5_resources/PES_Socket.mqh",
+    ):
+        assert "8090" not in (REPO_ROOT / rel).read_text(encoding="utf-8"), rel

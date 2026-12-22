@@ -176,7 +176,7 @@ class EaSettings(BaseModel):
     request_snapshot: bool = False
     use_socket: bool = True
     socket_host: Literal["127.0.0.1"] = "127.0.0.1"
-    socket_port: int = Field(default=8090, ge=1024, le=65535)
+    socket_port: int = Field(default=18089, ge=1024, le=65535)
 
     @model_validator(mode="before")
     @classmethod
@@ -194,6 +194,13 @@ class EaSettings(BaseModel):
         heartbeat = info.data.get("heartbeat_seconds")
         if heartbeat is not None and value < 2 * heartbeat:
             raise ValueError("timeout_seconds must be >= 2 x heartbeat_seconds")
+        return value
+
+    @field_validator("socket_port")
+    @classmethod
+    def _socket_port_distinct_from_engine(cls, value: int) -> int:
+        if value == PORT:
+            raise ValueError(f"socket_port must differ from engine port {PORT}")
         return value
 
 

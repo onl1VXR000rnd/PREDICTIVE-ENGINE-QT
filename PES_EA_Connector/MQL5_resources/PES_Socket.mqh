@@ -1,7 +1,7 @@
 //+------------------------------------------------------------------+
 //| PES_Socket.mqh                                                   |
 //| PREDICTIVE ENGINE - EA Connector: kanal kontrol TCP native       |
-//| JSON-lines di 127.0.0.1:<port> (default 8090), Fase 1.           |
+//| JSON-lines di 127.0.0.1:<port> (default 18089), Fase 1.          |
 //|                                                                  |
 //| Hanya perintah kontrol non-trading (sync_context, recompute,     |
 //| ping). EA ini TETAP read-only: tidak ada OrderSend di jalur ini. |
@@ -9,7 +9,7 @@
 //| Pakai socket bawaan MQL5 (SocketCreate/SocketConnect/...), tanpa |
 //| DLL. Alamat host harus diizinkan di terminal:                    |
 //|   Tools > Options > Expert Advisors > Allow WebRequest           |
-//|   tambahkan: http://127.0.0.1:8090  (host yang sama, port socket)|
+//|   tambahkan: http://127.0.0.1:18089 (host sama, port socket)     |
 //|                                                                  |
 //| Jika socket gagal, EA tetap bekerja penuh lewat polling HTTP     |
 //| (POST /api/v1/ea/commands/next) - kanal ini hanya mempercepat.   |

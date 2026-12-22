@@ -79,8 +79,8 @@ curl.exe http://127.0.0.1:8089/api/v1/health
 ## 4. Allow WebRequest and attach the EA
 
 1. In MT5: **Tools > Options > Expert Advisors > Allow WebRequest for listed URL**
-   and add exactly `http://127.0.0.1:8089` **and** `http://127.0.0.1:8090`
-   (8090 is the optional control socket port; without it the EA still works via
+   and add exactly `http://127.0.0.1:8089` **and** `http://127.0.0.1:18089`
+   (18089 is the optional control socket port; without it the EA still works via
    HTTP polling and the HUD shows `CONTROL : http polling`).
 2. Copy the whole `PES_EA_Connector` folder (including `MQL5_resources/`) to
    `<MT5 data folder>/MQL5/Experts/PES_EA_Connector/`. Open
