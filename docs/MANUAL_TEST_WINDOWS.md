@@ -148,6 +148,30 @@ curl.exe "http://127.0.0.1:8089/api/v1/signal?symbol=EURUSD&timeframe=M15"
   `symbol`, `broker_symbol`, `timeframe`, `context_rev`, `updated_by`,
   `updated_utc`, `syncing`.
 
+## 6c. Walk-forward evaluation checks (Phase 2 fix)
+
+Run this on the Windows PC with MT5 real data (XAUUSD plus the active
+timeframe/template); fixture data only exercises the mechanics.
+
+1. Set the active symbol/timeframe/template in Settings, connect the EA, and
+   open the WebUI **Evaluation** tab.
+2. Click **Run evaluation**. The report is generated for the current active
+   setting and saved under `data/evaluation/`.
+3. Check the active template panel:
+   - `VALIDATED`: release gate passes; directional overlay may activate.
+   - `REJECTED` / `INSUFFICIENT_DATA`: the gate stays strict (no directional
+     signal). The banner lists `Insufficient data:` reasons (if any) and each
+     failed criterion (`actual`, `rule`, criterion label), and the criteria
+     table marks it `FAIL`.
+4. Change a setting that affects evaluation (symbol, timeframe, active
+   template, template version/definition, backtest or market-state parameters)
+   without re-running: the Evaluation tab shows an `Evaluation stale` warning
+   listing the changed setting, and `/api/v1/templates` marks the active row
+   `STALE` (`release_status: "stale"`).
+5. Re-run evaluation after the change; the stale warning disappears and
+   `GET /api/v1/evaluation/summary` shows `walk_forward.stale: false`,
+   `evaluated_settings`, and `failed_criteria`.
+
 ## 7. Settings and safety
 
 - `PUT /api/v1/settings` with `risk.risk_pct = 999` returns 422 with
