@@ -88,11 +88,17 @@ class MT5Feed(DataFeed):
                     raise RuntimeError(f"MT5 initialize() failed: {getattr(mt5, 'last_error', lambda: None)()}")
                 self._client = mt5
                 self._owns_client = True
+                # Paket MetaTrader5 resmi tidak punya is_connected(); initialize()
+                # yang sukses adalah bukti koneksi IPC ke terminal.
+                if not callable(getattr(mt5, "is_connected", None)):
+                    self._connected = True
             else:
                 init_fn = getattr(self._client, "initialize", None)
                 if callable(init_fn) and not self.is_connected():
                     if not init_fn():
                         raise RuntimeError("MT5 initialize() failed")
+                    if not callable(getattr(self._client, "is_connected", None)):
+                        self._connected = True
             if not self.is_connected():
                 raise RuntimeError("MetaTrader5 terminal is not connected.")
             self._connected = True

@@ -304,6 +304,26 @@ def test_mt5_feed_connect_fails_cleanly_without_metatrader5_package(monkeypatch)
         feed.connect()
 
 
+def test_mt5_feed_connect_real_package_without_is_connected(monkeypatch):
+    import sys
+    import types
+
+    calls = []
+    fake_module = types.ModuleType("MetaTrader5")
+    fake_module.initialize = lambda *_a, **_k: calls.append("init") or True
+    fake_module.shutdown = lambda: calls.append("shutdown") or True
+    fake_module.last_error = lambda: (0, "no error")
+    monkeypatch.setitem(sys.modules, "MetaTrader5", fake_module)
+
+    feed = MT5Feed()
+    feed.connect()
+    assert calls == ["init"]
+    assert feed.is_connected() is True
+    feed.shutdown()
+    assert feed.is_connected() is False
+    assert calls == ["init", "shutdown"]
+
+
 # ------------------------------------------------------ engine sync / storage
 def test_recompute_backfills_once_then_incremental_without_duplicates(client, app):
     connect_ea(client)

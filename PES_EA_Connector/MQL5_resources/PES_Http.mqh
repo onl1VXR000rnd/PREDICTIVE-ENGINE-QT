@@ -55,7 +55,7 @@ string PeHttpErrorText(const int code, const int lastError)
    if(code > 0)
       return "HTTP " + IntegerToString(code);
    if(lastError == 4014 || code == -4014)
-      return "WebRequest blocked (4014): add the engine URL to Tools > Options > Expert Advisors > Allow WebRequest";
+      return "WebRequest 4014: allow engine URL in Tools>Options>Expert Advisors";
    if(lastError == 4060 || code == -4060)
       return "connection failed (4060): engine offline?";
    if(lastError == 5200 || code == -5200)
